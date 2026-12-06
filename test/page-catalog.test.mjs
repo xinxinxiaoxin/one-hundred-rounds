@@ -61,3 +61,20 @@ test('a late-starting gateway recovers the catalog without a settings write', as
   const recovered = await snapshot(folder, id, row => Array.isArray(row.models));
   assert.deepEqual(recovered.providers, []);
 });
+
+test('opening the page waits for a new catalog before displaying or reporting an error', async () => {
+  const source = await readFile(new URL('../ui/catalog.js', import.meta.url), 'utf8');
+  const id = '4'.repeat(32);
+  const old = { id, updatedAt: 1, models: [{ id: 'old/disabled' }] };
+  const current = { id, updatedAt: 2, models: [{ id: 'live/selected' }] };
+  for (const previous of [old, { id, updatedAt: 1, error: 'gateway offline' }]) {
+    const observed = [previous, previous, current];
+    const context = {
+      id, read: async () => observed.shift(),
+      setTimeout: (callback, ms) => setTimeout(callback, Math.min(ms, 1)),
+    };
+    const actual = await runInNewContext(`${source}\ncatalogId = id; readCatalog = read; requestCatalog();`, context);
+    assert.deepEqual(actual.models, current.models);
+    assert.equal(observed.length, 0);
+  }
+});

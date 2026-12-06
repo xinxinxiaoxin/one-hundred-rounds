@@ -105,16 +105,16 @@ async function loadCatalog(confirmCurrent = false) {
     if (!confirmCurrent) return catalogRead;
     await catalogRead;
   }
-  catalogRead = refreshCatalog(confirmCurrent).finally(() => { catalogRead = undefined; });
+  catalogRead = refreshCatalog().finally(() => { catalogRead = undefined; });
   return catalogRead;
 }
 
-async function refreshCatalog(confirmCurrent) {
+async function refreshCatalog() {
   refresh.disabled = true;
   modelHelp.textContent = '正在读取启用目录…';
   modelHelp.dataset.error = 'false';
   try {
-    catalog = await requestCatalog(confirmCurrent);
+    catalog = await requestCatalog();
     const active = new Set(catalog.providers.map(row => row.id));
     const inactive = [];
     for (const [id, added] of providerChanges) {

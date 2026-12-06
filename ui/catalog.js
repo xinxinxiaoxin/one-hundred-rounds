@@ -44,14 +44,16 @@ async function initializeCatalog(saved) {
   return true;
 }
 
-async function requestCatalog(confirmCurrent = false) {
-  const deadline = Date.now() + (confirmCurrent ? 30000 : 15000);
+async function requestCatalog() {
+  const deadline = Date.now() + 30000;
   let firstRevision;
   do {
     const catalog = await readCatalog(catalogId);
-    if (catalog?.error) throw new Error(catalog.error);
     if (catalog?.id === catalogId) {
-      if (!confirmCurrent || (firstRevision !== undefined && firstRevision !== catalog.updatedAt)) return catalog;
+      if (firstRevision !== undefined && firstRevision !== catalog.updatedAt) {
+        if (catalog.error) throw new Error(catalog.error);
+        return catalog;
+      }
       firstRevision = catalog.updatedAt;
     }
     await catalogDelay(350);
