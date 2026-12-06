@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import test, { after } from 'node:test';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { MARKER, CODEX_COMPACT, compacting, historyReplies, windowIdentity, hookWaitMs } from '../lib/policy.js';
+import * as middleware from '../guard.middleware.js';
+import { modelContext, summaryPrefix, matchesSummary } from '../lib/compact.mjs';
+
+process.env.XDG_CONFIG_HOME = await mkdtemp(join(tmpdir(), 'one-hundred-regressions-'));
+const hooks = await import('../counter.hooks.js');
+const realFetch = globalThis.fetch;
+let summaryDelay = 0;
+const summaryCalls = [];
+globalThis.fetch = async (url, init) => {
+  if (url.endsWith('/v1/models')) return Response.json({ data: [{ id: 'selected/model', context_window: 200000 }, { id: 'group/rotation', context_window: 200000 }] });
+  if (url.includes('/v1/magpie/accounts')) return Response.json({ data: [{ models: [{ id: 'selected/unlisted', context_window: 800000 }] }] });
+  const body = JSON.parse(init.body);
+  summaryCalls.push(body);
+  if (summaryDelay) await delay(summaryDelay);
+  return Response.json({ output: [{ type: 'message', content: [{ type: 'output_text', text: 'Saved task summary.' }] }] });
+};
+after(() => { globalThis.fetch = realFetch; });
+
+const options = { providers: ['selected'], backupModel: 'backup/model', gatewayTimeoutMs: 1000 };
+const context = session => ({ protocol: 'responses', agent: 'codex', session, options });
+const history = (turns, task = 'Complete the task') => {
+  const items = [{ role: 'user', content: task }];
+  for (let i = 0; i < turns; i++) items.push({ role: 'assistant', content: `Step ${i}` }, { role: 'user', content: 'Continue.' });
+  return items;
+};
+
+function route(body, ctx, provider = 'selected') {
+  const state = { ...ctx, state: {}, provider: { id: provider, model: 'model' }, reject: (status, message) => ({ status, message }) };
+  const request = structuredClone(body);
+  const handled = middleware.onRequest(request, state);
+  if (handled?.status) return { rejected: handled, state };
+  middleware.onProvider(request, state);
+  return { request, state };
+}
+
+test('unselected direct providers are never marked or summarized', async () => {
+  const body = { model: 'untouched/model', input: history(150) };
+  const before = summaryCalls.length;
+  assert.equal(await hooks.onRequest(body, context('untouched')), undefined);
+  assert.equal(body[MARKER], undefined);
+  assert.equal(summaryCalls.length, before);
+});
+
+test('parallel tools, reasoning and commentary within a response count once', () => {
+  const input = [{ role: 'user', content: 'Read in parallel' }];
+  for (let turn = 0; turn < 24; turn++) {
+    input.push({ type: 'reasoning' }, { role: 'assistant', content: 'Reading' });
+    for (let i = 0; i < 4; i++) input.push({ type: 'function_call', call_id: `${turn}-${i}` });
+    for (let i = 0; i < 4; i++) input.push({ type: 'function_call_output', call_id: `${turn}-${i}`, output: 'done' });
+  }
+  assert.equal(historyReplies({ input }, 'responses'), 24);
+});
+
+test('quoted compaction text keeps ordinary task routing and is restored upstream', async () => {
+  const ctx = context('quoted');
+  const question = `Explain this log: ${CODEX_COMPACT}`;
+  const body = { model: 'selected/model', input: [...history(97), { role: 'user', content: question }], client_metadata: { 'x-codex-turn-metadata': '{"request_kind":"turn"}' } };
+  assert.equal(compacting(body, ctx), false);
+  const handled = await hooks.onRequest(body, ctx);
+  const { request } = route(handled, ctx);
+  assert.equal(request.model, body.model);
+  assert.equal(request.input.at(-1).content, question);
+  assert.ok(!JSON.stringify(summaryCalls.at(-1).input).includes(question));
+});
+
+test('native compaction reuses the saved summary and renews the upstream cache session', async () => {
+  const ctx = context('native-summary');
+  const input = history(96);
+  const short = await hooks.onRequest({ model: 'selected/model', input }, ctx);
+  const first = route(short, ctx).request;
+  assert.ok(first.input.length <= 14);
+  const count = summaryCalls.length;
+  const native = await hooks.onRequest({ model: 'selected/model', input: [...input, { role: 'user', content: CODEX_COMPACT }] }, ctx);
+  const request = route(native, ctx).request;
+  assert.ok(request.input.length <= 15);
+  assert.match(request.input[0].content, /Saved task summary/);
+  assert.equal(request.prompt_cache_key, first.prompt_cache_key);
+  assert.equal(summaryCalls.length, count);
+  const nextWindow = await hooks.onRequest({ model: 'selected/model', input: [{ role: 'user', content: 'Native summary of prior work' }] }, ctx);
+  assert.notEqual(route(nextWindow, ctx).request.prompt_cache_key, first.prompt_cache_key);
+});
+
+test('short hook budgets hold the request and reuse one background summary', async () => {
+  const ctx = { ...context('short-timeout'), options: { ...options, gatewayTimeoutMs: 100 } };
+  summaryDelay = 150;
+  const before = summaryCalls.length;
+  const body = { model: 'selected/model', input: history(96) };
+  const pending = await hooks.onRequest(structuredClone(body), ctx);
+  assert.equal(route(pending, ctx).rejected.status, 503);
+  await delay(180);
+  summaryDelay = 0;
+  const retry = await hooks.onRequest(structuredClone(body), ctx);
+  assert.ok(route(retry, ctx).request.input.length <= 14);
+  assert.equal(summaryCalls.length - before, 1);
+  assert.equal(hookWaitMs({}), 750);
+  assert.ok(hookWaitMs({ gatewayTimeoutMs: 100 }) < 100);
+});
+
+test('a missing or timed-out hook cannot forward a selected long history', () => {
+  const ctx = context('missing-hook');
+  const body = { model: 'selected/model', input: history(98) };
+  assert.equal(route(body, ctx).rejected.status, 503);
+});
+
+test('group summaries use only history actually delivered to the selected member', async () => {
+  const ctx = context('rotation');
+  const input = history(95, 'Selected group work');
+  const before = summaryCalls.length;
+  const marked = await hooks.onRequest({ model: 'group/rotation', input }, ctx);
+  assert.equal(summaryCalls.length, before);
+  const selected = route(marked, ctx);
+  const reply = { usage: { input_tokens: 100, output_tokens: 5, total_tokens: 105 } };
+  middleware.onResponse(reply, { ...selected.state, status: 200 });
+  await hooks.onResponse(reply, { ...ctx, request: marked, success: true });
+  const unrelated = [...input, { role: 'user', content: 'UNSELECTED_PRIVATE_INSTRUCTION' }];
+  const next = await hooks.onRequest({ model: 'group/rotation', input: unrelated }, ctx);
+  const untouched = route(next, ctx, 'untouched');
+  assert.deepEqual(untouched.request.input, unrelated);
+  assert.equal(summaryCalls.length - before, 1);
+  assert.ok(!JSON.stringify(summaryCalls.at(-1)).includes('UNSELECTED_PRIVATE_INSTRUCTION'));
+  await hooks.onResponse({ usage: {} }, { ...ctx, request: next, success: true });
+  assert.equal(summaryCalls.length - before, 1);
+});
+
+test('a callable model outside the short catalog uses full account metadata', async () => {
+  assert.equal(await modelContext('selected/unlisted', AbortSignal.timeout(1000)), 800000);
+  const ctx = context('unlisted');
+  const body = await hooks.onRequest({ model: 'selected/unlisted', input: history(94) }, ctx);
+  assert.equal(body[MARKER].context, 800000);
+});
+
+test('forked Claude subagents distinguish child assignments beyond inherited tools', () => {
+  const inherited = [{ role: 'user', content: 'Parent task' }, { role: 'assistant', content: [{ type: 'tool_use', id: 'parent-read' }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'parent-read', content: 'done' }] }];
+  const body = id => ({ model: 'selected/claude', messages: [...inherited, { role: 'user', content: `Child assignment ${id}` }, { role: 'assistant', content: [{ type: 'tool_use', id: `child-${id}` }] }] });
+  const ctx = { agent: 'claude', protocol: 'anthropic', kind: 'subagent', session: 'parent' };
+  assert.notEqual(windowIdentity(body('a'), ctx), windowIdentity(body('b'), ctx));
+  const movedCache = body('a');
+  movedCache.messages[0].cache_control = { type: 'ephemeral' };
+  assert.equal(windowIdentity(body('a'), ctx), windowIdentity(movedCache, ctx));
+});
+
+test('request-per-minute errors keep their original status and message', () => {
+  const error = { error: { type: 'rate_limit_error', message: 'This session has a rate limit of 100 requests per minute. Retry after 20 seconds.' } };
+  const original = structuredClone(error);
+  middleware.onResponse(error, { protocol: 'anthropic', state: { active: true }, status: 429 });
+  assert.deepEqual(error, original);
+});
+
+test('a moved Claude cache hint preserves a summary but changed tool input invalidates it', () => {
+  const original = history(16);
+  original[1].content = [{ type: 'tool_use', id: 'cache-tool', input: { cache_control: 'user data' }, cache_control: { type: 'ephemeral' } }];
+  const compact = summaryPrefix(original, original, 'anthropic');
+  const moved = structuredClone(original);
+  delete moved[1].content[0].cache_control;
+  assert.equal(matchesSummary(moved, compact), true);
+  moved[1].content[0].input.cache_control = 'different user data';
+  assert.equal(matchesSummary(moved, compact), false);
+});

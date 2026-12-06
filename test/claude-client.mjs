@@ -32,6 +32,8 @@ export async function runClaude({ directory, base, env, setHandler }) {
   let steps = 0;
   let compactions = 0;
   let childDone = false;
+  let parentReceived = false;
+  const childResult = `CLAUDE_CHILD_RESULT_${randomUUID()}`;
   let fallbackSeen = false;
   let spawned = false;
   let finishChild;
@@ -62,7 +64,7 @@ export async function runClaude({ directory, base, env, setHandler }) {
       } else if (isChild) {
         childDone = true;
         finishChild();
-        reply(res, body, [{ type: 'text', text: 'CLAUDE_CHILD_DONE' }]);
+        reply(res, body, [{ type: 'text', text: childResult }]);
       } else if (!spawned) {
         const agentTool = body.tools?.find(tool => ['Agent', 'Task'].includes(tool.name));
         assert.ok(agentTool, `没有子代理工具 ${JSON.stringify(body.tools?.map(tool => tool.name))}`);
@@ -70,7 +72,9 @@ export async function runClaude({ directory, base, env, setHandler }) {
         reply(res, body, [{ type: 'tool_use', id: `toolu_${randomUUID()}`, name: agentTool.name, input: { subagent_type: 'guard-worker', description: 'Verify fixture reads', prompt: `Read ${readPath} until the fixture instructs you to finish.` } }]);
       } else {
         await childFinished;
-        reply(res, body, [{ type: 'text', text: 'CLAUDE_PARENT_RECEIVED_CHILD_DONE' }]);
+        const received = body.messages.filter(item => item.role === 'user');
+        parentReceived ||= JSON.stringify(received).includes(childResult);
+        reply(res, body, [{ type: 'text', text: parentReceived ? `Parent received ${childResult}` : 'Waiting for the delegated fixture result.' }]);
       }
       return true;
     } catch (error) { failure = error; res.writeHead(500); res.end(error.message); return true; }
@@ -96,7 +100,9 @@ export async function runClaude({ directory, base, env, setHandler }) {
   await writeFile(path.join(directory, 'claude-traffic.json'), JSON.stringify(traffic, null, 2));
   if (failure) throw failure;
   assert.equal(code, 0, stderr.slice(-1800) + output.slice(-2000));
-  assert.ok(childDone && output.includes('CLAUDE_PARENT_RECEIVED_CHILD_DONE'), output.slice(-3000));
+  const notifications = output.trim().split('\n').map(line => JSON.parse(line));
+  assert.ok(childDone && notifications.some(item => item.subtype === 'task_notification' && item.status === 'completed' && item.summary?.includes(childResult)), '未收到客户端产生的子代理完成通知。' + output.slice(-3000));
+  assert.ok(parentReceived, '父模型收到的上下文缺少子代理的唯一结果');
   assert.ok(compactions > 0 || fallbackSeen, 'Claude 子代理未完成压缩');
   if (process.env.ROUND_GUARD_EARLY_ERROR === '1') assert.ok(recoveredFromLimit, '提前达限后没有压缩恢复');
   console.log(`PASS Claude桌面内置执行器: 子代理${steps - 1}次工具续接、原生压缩${compactions}次、插件摘要${fallbackSeen ? '已生效' : '未触发'}、结果交回父会话`);

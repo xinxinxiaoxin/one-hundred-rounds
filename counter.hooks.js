@@ -1,109 +1,213 @@
-import { MARKER, INTERNAL_AGENT, optionsOf, compacting, historyReplies, windowIdentity, itemsOf, markerFrom } from './lib/policy.js';
+import { randomUUID } from 'node:crypto';
+import { MARKER, optionsOf, handles, directProviderOf, hookWaitMs, compacting, historyReplies, windowIdentity, nativeWindowSession, itemsOf, markerFrom } from './lib/policy.js';
 import { createStore, digest } from './lib/state.mjs';
-import { modelCatalog, summarize, matchesSummary, applySummary } from './lib/compact.mjs';
+import { modelContext, summarize, matchesSummary, applySummary, summaryPrefix } from './lib/compact.mjs';
 import { createSummaryJobs } from './lib/summary-jobs.mjs';
 
 const store = createStore();
 const jobs = createSummaryJobs();
-let cachedCatalog;
-let catalogAt = 0;
+const groupSummaries = new Map();
+const contexts = new Map();
 
-async function catalog(signal) {
-  if (!cachedCatalog || Date.now() - catalogAt > 60000) {
-    cachedCatalog = await modelCatalog(signal);
-    catalogAt = Date.now();
+async function contextFor(model, signal, deadline) {
+  const cached = contexts.get(model);
+  if (cached && Date.now() - cached.at < 60000) return cached.value;
+  const waitMs = Math.min(1000, Math.floor((deadline - Date.now()) / 2));
+  if (waitMs <= 0) return 0;
+  const timeout = AbortSignal.timeout(waitMs);
+  let value;
+  try { value = await modelContext(model, AbortSignal.any([signal, timeout])); }
+  catch (error) { if (timeout.aborted) return 0; throw error; }
+  if (contexts.size >= 512) contexts.delete(contexts.keys().next().value);
+  contexts.set(model, { value, at: Date.now() });
+  return value;
+}
+
+async function withinBudget(work, signal, pending) {
+  if (signal.aborted) return pending;
+  let cancel;
+  const expired = new Promise(resolve => {
+    cancel = () => resolve(pending);
+    signal.addEventListener('abort', cancel, { once: true });
+  });
+  try { return await Promise.race([work, expired]); }
+  finally { signal.removeEventListener('abort', cancel); }
+}
+
+function paused(body, message = 'one hundred rounds 正在准备会话摘要，请稍后重试。', status = 503) {
+  return { ...body, [MARKER]: { hold: { status, message } } };
+}
+
+function patchFor(state, items, protocol) {
+  const changed = state.compact && !matchesSummary(items, state.compact);
+  const compact = changed ? undefined : state.compact;
+  const effective = compact ? applySummary(items, compact) : items;
+  return {
+    requests: Math.max(changed ? 0 : state.requests, countReplies(effective, protocol)),
+    items: compact ? effective : undefined,
+    session: changed ? undefined : state.upstreamSession,
+    compacted: Boolean(compact),
+  };
+}
+
+function countReplies(items, protocol) {
+  return historyReplies({ [protocol === 'responses' ? 'input' : 'messages']: items }, protocol);
+}
+
+function clearFailure(state, model, items) {
+  if (state.summaryModel !== model || Date.now() - (state.errorAt || 0) >= 60000 || (state.failedPrefix && !matchesSummary(items, state.failedPrefix))) {
+    delete state.failures;
+    delete state.error;
+    delete state.failedPrefix;
   }
-  return cachedCatalog;
+  state.summaryModel = model;
+}
+
+function recordFailure(state, message, prefix) {
+  state.error = message;
+  state.errorAt = Date.now();
+  state.failures = (state.failures || 0) + 1;
+  state.failedPrefix = prefix;
+}
+
+function acceptSummary(state, summary, original, protocol) {
+  if (!matchesSummary(original, summary)) throw new Error('待压缩历史已改变，请重试。');
+  state.compact = summary;
+  state.requests = countReplies(applySummary(original, summary), protocol);
+  state.upstreamSession = randomUUID();
+  delete state.error;
+  delete state.failures;
+  delete state.failedPrefix;
 }
 
 export async function onRequest(body, ctx) {
   const options = optionsOf(ctx.options);
-  const agent = ctx.caller?.agent || ctx.agent;
-  if (!options.enabled || !options.providers.length || agent === INTERNAL_AGENT || !['responses', 'anthropic'].includes(ctx.protocol)) return;
+  if (!handles(body, ctx, options)) return;
+  const directProvider = directProviderOf(body.model, options.providers);
   const key = digest(windowIdentity(body, ctx));
-  const signal = AbortSignal.any([ctx.signal || new AbortController().signal, AbortSignal.timeout(25000)]);
-  return store.update(key, async window => {
-    const directProvider = options.providers.find(id => body.model.startsWith(`${id}/`));
-    const providers = directProvider ? [directProvider] : Object.keys(window.providers).filter(id => options.providers.includes(id));
-    if (compacting(body, ctx)) {
-      if (options.backupModel && providers.length && (window.failed || historyReplies(body, ctx.protocol) >= options.fallbackAt || providers.some(id => (window.providers[id]?.requests || window.requests) >= options.fallbackAt))) {
-        body[MARKER] = { native: true, backupModel: options.backupModel };
-        return body;
-      }
-      return undefined;
-    }
-    const original = itemsOf(body, ctx.protocol);
-    window.requests = Math.max(window.requests, historyReplies(body, ctx.protocol)) + 1;
-    const mark = { key, providers: options.providers, requests: window.requests, roundLimit: options.roundLimit, patches: {}, context: 0 };
-    if (window.requests >= options.roundLimit) {
-      try {
-        const model = (await catalog(signal)).find(row => row.id === body.model);
-        mark.context = model?.context_window || 0;
-      } catch (error) { console.warn(`one hundred rounds：${error.message}`); }
-    }
-    for (const id of providers) {
-      const state = window.providers[id] ||= { requests: window.requests - 1, model: body.model };
-      if (state.compact && !matchesSummary(original, state.compact)) {
-        delete state.compact;
-        state.requests = historyReplies(body, ctx.protocol);
-        delete state.failures;
-      }
-      const effective = state.compact ? applySummary(original, state.compact) : original;
-      const effectiveBody = { ...body, [ctx.protocol === 'responses' ? 'input' : 'messages']: effective };
-      state.requests = Math.max(state.requests, historyReplies(effectiveBody, ctx.protocol)) + 1;
-      let compacted = false;
-      let pending = false;
-      if (state.requests >= options.fallbackAt) {
-        try {
-          const summaryModel = options.backupModel || state.model || body.model;
-          if (state.summaryModel !== summaryModel || Date.now() - (state.errorAt || 0) > 60000) {
-            delete state.failures;
-            delete state.error;
+  const budget = hookWaitMs(ctx.options);
+  const deadline = Date.now() + budget;
+  const signal = AbortSignal.any([ctx.signal || new AbortController().signal, AbortSignal.timeout(budget)]);
+  const hold = directProvider ? paused(body) : undefined;
+  try {
+    const work = store.update(key, async window => {
+      if (signal.aborted) return hold;
+      const original = itemsOf(body, ctx.protocol);
+      const native = compacting(body, ctx);
+      const mark = { key, native, providers: options.providers, requests: historyReplies(body, ctx.protocol) + 1, roundLimit: options.roundLimit, fallbackAt: options.fallbackAt, patches: {}, context: 0, directProvider };
+      if (directProvider) {
+        const state = window.providers[directProvider] ||= { requests: historyReplies(body, ctx.protocol), model: body.model };
+        if (state.compact && !matchesSummary(original, state.compact)) {
+          delete state.compact;
+          state.requests = historyReplies(body, ctx.protocol);
+          delete state.upstreamSession;
+          delete state.failures;
+          delete state.error;
+        }
+        state.upstreamSession ||= nativeWindowSession(body, ctx, digest);
+        let patch = patchFor(state, original, ctx.protocol);
+        if (!native) {
+          if (patch.requests + 1 >= options.fallbackAt) {
+            const summaryModel = options.backupModel || body.model;
+            clearFailure(state, summaryModel, original);
+            if ((state.failures || 0) >= 2) return paused(body, `one hundred rounds 摘要失败。${state.error} 请检查备用模型，或一分钟后重试。`, 400);
+            const source = summaryPrefix(original, patch.items || original, ctx.protocol);
+            const result = await jobs.wait(`${key}/${directProvider}/${summaryModel}/${source.prefix}`, () => summarize(body, ctx.protocol, state.compact, summaryModel, AbortSignal.timeout(180000)), signal);
+            if (result.pending) return hold;
+            if (result.error) {
+              recordFailure(state, result.error, source);
+              return paused(body, `one hundred rounds 摘要失败。${state.error}`, state.failures >= 2 ? 400 : 503);
+            }
+            acceptSummary(state, result.summary, original, ctx.protocol);
+            patch = patchFor(state, original, ctx.protocol);
           }
-          state.summaryModel = summaryModel;
-          if ((state.failures || 0) >= 2) throw new Error(state.error);
-          const result = await jobs.wait(`${key}/${id}/${summaryModel}`, () => summarize(body, ctx.protocol, state.compact, summaryModel, AbortSignal.timeout(180000)), signal);
-          pending = result.pending === true;
-          if (result.error) { state.failures = (state.failures || 0) + 1; state.errorAt = Date.now(); throw new Error(result.error); }
-          if (result.summary) {
-            if (!matchesSummary(original, result.summary)) throw new Error('待压缩历史已改变，请重新发起压缩');
-            state.compact = result.summary;
-            state.requests = historyReplies({ ...body, [ctx.protocol === 'responses' ? 'input' : 'messages']: applySummary(original, result.summary) }, ctx.protocol) + 1;
-            compacted = true;
-            delete state.error;
-            delete state.failures;
-            console.log(`one hundred rounds：${ctx.kind || '会话'} ${id} 已生成摘要`);
-          }
-        } catch (error) {
-          state.error = error.message;
-          console.warn(`one hundred rounds：${id} ${error.message}`);
+          patch.requests++;
+        } else if (options.backupModel && (window.failed || state.requests >= options.roundLimit)) {
+          mark.backupModel = options.backupModel;
+        }
+        mark.patches[directProvider] = patch;
+        mark.requests = patch.requests;
+      } else {
+        // Only prepare summaries after a selected group member actually answers.
+        mark.sequence = ++window.requests;
+        const nativeSession = nativeWindowSession(body, ctx, digest);
+        for (const id of options.providers) {
+          const state = window.providers[id];
+          if (!state && !nativeSession) continue;
+          const patch = patchFor(state || { requests: 0 }, original, ctx.protocol);
+          patch.session ||= nativeSession;
+          patch.previousSession = state?.upstreamSession;
+          patch.requests++;
+          mark.patches[id] = patch;
         }
       }
-      mark.patches[id] = {
-        requests: state.requests,
-        compacted,
-        items: state.compact ? applySummary(original, state.compact) : undefined,
-        error: state.error,
-        pending,
-      };
-    }
-    if (directProvider) {
-      const patch = mark.patches[directProvider];
-      if (patch.pending || patch.error) mark.hold = { status: patch.pending || window.providers[directProvider].failures < 2 ? 503 : 400, message: patch.pending ? 'one hundred rounds 正在生成会话摘要，请稍后重试。' : `one hundred rounds 摘要失败：${patch.error}。请在插件页面检查备用摘要模型，或一分钟后重试。` };
-    }
-    body[MARKER] = mark;
-    return body;
-  });
+      if (!native && (mark.requests >= options.roundLimit || Object.values(mark.patches).some(patch => patch.requests >= options.roundLimit))) {
+        try { mark.context = await contextFor(body.model, signal, deadline); }
+        catch (error) { console.warn(`one hundred rounds 模型信息读取失败。${error.message}`); }
+      }
+      if (signal.aborted) return hold;
+      if (directProvider && !native) window.providers[directProvider].requests = mark.requests;
+      return { ...body, [MARKER]: mark };
+    });
+    return await withinBudget(work, signal, hold);
+  } catch (error) {
+    console.warn(`one hundred rounds 无法准备保护状态。${error.message}`);
+    return directProvider ? paused(body, `one hundred rounds 无法准备保护状态。${error.message}`) : undefined;
+  }
 }
 
 export async function onResponse(reply, ctx) {
-  const mark = markerFrom(ctx.request || {});
+  const request = ctx.request || {};
+  const mark = markerFrom(request);
   const report = reply?.usage?.[MARKER];
-  if (!mark?.key) return;
+  if (!mark?.key || mark.hold || mark.native) return;
+  const options = optionsOf(ctx.options);
+  if (!options.enabled || (!mark.directProvider && !options.providers.includes(report?.provider))) return;
   await store.update(mark.key, window => {
     window.failed = ctx.success === false;
-    if (!report?.provider) return;
-    const state = window.providers[report.provider] ||= { requests: mark.requests };
+    if (!report?.provider || !options.providers.includes(report.provider)) return;
+    const state = window.providers[report.provider] ||= { requests: 0 };
+    if (mark.directProvider) return;
+    const original = itemsOf(request, ctx.protocol);
+    const patch = mark.patches[report.provider];
+    if (patch?.previousSession !== state.upstreamSession && patch?.session !== state.upstreamSession) return;
+    if (mark.sequence < state.lastSequence) {
+      if (patch?.session === state.upstreamSession) state.requests++;
+      return;
+    }
+    state.lastSequence = mark.sequence;
+    if (state.compact && !matchesSummary(original, state.compact)) {
+      delete state.compact;
+      state.requests = 0;
+    }
+    state.upstreamSession = patch?.session;
     state.model = report.model;
+    state.requests = Math.max(state.requests + 1, report.requests);
+    const model = options.backupModel || report.model;
+    clearFailure(state, model, original);
+    const jobKey = `${mark.key}/${report.provider}`;
+    const current = groupSummaries.get(jobKey);
+    if (current) {
+      if (current.model === model && matchesSummary(original, current.source)) return;
+      groupSummaries.delete(jobKey);
+      current.controller.abort();
+    }
+    if (ctx.success === false || state.requests < options.fallbackAt - 1 || (state.failures || 0) >= 2) return;
+    const source = summaryPrefix(original, patch?.items || original, ctx.protocol);
+    const job = { model, source, controller: new AbortController() };
+    groupSummaries.set(jobKey, job);
+    const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(180000)]);
+    const finish = (summary, error) => store.update(mark.key, latest => {
+      if (groupSummaries.get(jobKey) !== job) return;
+      groupSummaries.delete(jobKey);
+      if (latest.providers[report.provider] !== state) return;
+      if (error) {
+        recordFailure(state, error.message, source);
+        console.warn(`one hundred rounds 路由组摘要失败。${error.message}`);
+      } else acceptSummary(state, summary, original, ctx.protocol);
+    });
+    summarize(request, ctx.protocol, state.compact, model, signal)
+      .then(summary => finish(summary), error => finish(undefined, error))
+      .catch(error => console.warn(`one hundred rounds 状态保存失败。${error.message}`));
   });
 }

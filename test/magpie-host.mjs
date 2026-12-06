@@ -13,6 +13,8 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const magpie = process.env.ROUND_GUARD_MAGPIE || path.join(process.env.LOCALAPPDATA, 'Programs/magpie/magpie.exe');
 const bun = process.env.ROUND_GUARD_BUN || path.join(process.env.USERPROFILE, '.cache/magpie/bun/1.4.5/magpie-bun.exe');
 const captures = [];
+const sessionCounts = new Map();
+let rejectedAtLimit = 0;
 let summaryFailure = false;
 let summaryDelay = 0;
 let clientHandler;
@@ -50,7 +52,15 @@ const upstream = http.createServer(async (req, res) => {
     if (clientHandler && await clientHandler(req, res, body)) return;
     const summary = body.instructions?.includes('Summarize this coding conversation');
     if (summary && summaryDelay) await delay(summaryDelay);
-    const limit = JSON.stringify(body.input || body.messages).includes('FIXTURE_LIMIT_ERROR');
+    let session = body.prompt_cache_key;
+    if (body.metadata?.user_id) {
+      try { session = JSON.parse(body.metadata.user_id).session_id; } catch {}
+    }
+    const key = `${req.url}/${body.model}/${session}`;
+    if (session && !summary) sessionCounts.set(key, (sessionCounts.get(key) || 0) + 1);
+    const exhausted = session && sessionCounts.get(key) > 100;
+    if (exhausted) rejectedAtLimit++;
+    const limit = exhausted || JSON.stringify(body.input || body.messages).includes('FIXTURE_LIMIT_ERROR');
     if (limit || (summary && summaryFailure)) {
       res.writeHead(400, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ error: { type: 'invalid_request_error', code: 'session_limit', message: 'This session has reached the limit of 100 requests. Please compact your conversation.' } }));
@@ -111,7 +121,7 @@ const base = `http://127.0.0.1:${port}`;
 async function ask(protocol, model, items, session, stream = false, subagent = false) {
   const body = protocol === 'responses'
     ? { model, input: items, stream, prompt_cache_key: session }
-    : { model, messages: items, stream, max_tokens: 1024 };
+    : { model, messages: items, stream, max_tokens: 1024, metadata: { user_id: JSON.stringify({ device_id: 'fixture', session_id: session }) } };
   const response = await fetch(`${base}/v1/${protocol === 'responses' ? 'responses' : 'messages'}`, {
     method: 'POST', headers: {
       'content-type': 'application/json', authorization: `Bearer magpie-${protocol === 'responses' ? 'codex' : 'claude'}`,
@@ -134,7 +144,7 @@ try {
   assert.ok((await cli('data')).includes(config), '独立配置目录未生效');
   await cli('plugin', 'add', root);
   const installed = JSON.parse(await readFile(path.join(config, 'plugins.json'), 'utf8'));
-  installed.plugins[0].options = { enabled: true, providers: ['selected'], roundLimit: 95, fallbackAt: 97, backupModel: 'backup/model', gatewayTimeoutMs: 30000 };
+  installed.plugins[0].options = { enabled: true, providers: ['selected'], roundLimit: 95, fallbackAt: 97, backupModel: 'backup/model', gatewayTimeoutMs: Number(process.env.ROUND_GUARD_HOOK_BUDGET || 30000) };
   await json(path.join(config, 'plugins.json'), installed);
   gateway = spawn(magpie, ['serve', `--web=127.0.0.1:${webPort}`], { cwd: directory, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   for (const stream of [gateway.stdout, gateway.stderr]) stream.on('data', chunk => { log = (log + chunk).slice(-15000); });
@@ -144,13 +154,30 @@ try {
   }
   const models = await (await fetch(`${base}/v1/models`)).json();
   assert.equal(models.data.find(row => row.id === 'selected/model')?.context_window, 200000, JSON.stringify(models));
+  // Exercise the limiter through a provider outside the plugin selection.
+  for (let count = 1; count <= 101; count++) {
+    const plain = await ask('responses', 'untouched/model', [{ role: 'user', content: 'control' }], 'limit-control');
+    assert.equal(plain.status, count <= 100 ? 200 : 400, `unprotected request ${count}`);
+  }
+  assert.equal(rejectedAtLimit, 1);
   for (const protocol of ['responses', 'anthropic']) {
     const session = `fixture-${protocol}`;
     const items = [{ role: 'user', content: 'Read the files and continue the assigned task.' }];
     let at95;
+    const forwardedWindows = new Set();
+    let lastKey;
     for (let count = 1; count <= 200; count++) {
+      const before = captures.length;
       const result = await ask(protocol, 'selected/model', items, session, count >= 95, protocol === 'anthropic');
       assert.equal(result.status, 200, JSON.stringify(result));
+      const upstreamBody = captures.at(-1).body;
+      const upstreamKey = protocol === 'responses' ? upstreamBody.prompt_cache_key : JSON.parse(upstreamBody.metadata.user_id).session_id;
+      assert.ok(upstreamKey);
+      if (lastKey && lastKey !== upstreamKey) {
+        assert.ok(captures.slice(before).some(row => row.body.instructions?.includes('Summarize this coding conversation')), '上游窗口只能在摘要成功后更新');
+      }
+      lastKey = upstreamKey;
+      forwardedWindows.add(upstreamKey);
       if (count === 95) {
         at95 = result.body.usage;
         assert.ok((protocol === 'responses' ? at95.total_tokens : at95.input_tokens) > 200000, JSON.stringify(at95));
@@ -166,6 +193,7 @@ try {
         items.push({ role: 'assistant', content: [{ type: 'tool_use', id: `call_${count}`, name: 'read_file', input: {} }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: `call_${count}`, content: `read ${count}` }] });
       }
     }
+    assert.ok(forwardedWindows.size >= 3, `${protocol} 未完成两次窗口切换`);
     const summaries = captures.filter(row => row.body.instructions?.includes('Summarize this coding conversation'));
     assert.ok(summaries.length > 0);
     console.log(`PASS ${protocol}: 95轮信号、97轮摘要、200轮连续续接`);
@@ -181,6 +209,17 @@ try {
     else assert.ok(error.body.error.message.includes('100 requests'), JSON.stringify(error));
     console.log(`PASS ${protocol}: ${protocol === 'anthropic' ? '100次错误转为客户端上下文错误' : '100次错误保留原始诊断'}`);
   }
+  assert.equal(rejectedAtLimit, 1, '摘要后仍沿用已耗尽的上游会话标识');
+  console.log('PASS 上游按会话累计100次限制，两协议均完成200次续跑');
+  const compactHistory = [{ role: 'user', content: 'native reuse task' }];
+  for (let i = 0; i < 96; i++) compactHistory.push({ role: 'assistant', content: `step ${i}` }, { role: 'user', content: 'Continue' });
+  const compacted = await ask('responses', 'selected/model', compactHistory, 'native-reuse');
+  assert.equal(compacted.status, 200);
+  const native = await ask('responses', 'selected/model', [...compactHistory, { role: 'user', content: 'You are performing a CONTEXT CHECKPOINT COMPACTION.' }], 'native-reuse');
+  assert.equal(native.status, 200);
+  assert.ok(captures.at(-1).body.input.length < 20, '原生压缩恢复了完整旧历史');
+  assert.ok(JSON.stringify(captures.at(-1).body.input).includes('SUMMARY_OK'));
+  console.log('PASS 原生压缩复用插件摘要');
   const state = JSON.parse(await readFile(path.join(config, 'round-guard/state.json'), 'utf8'));
   assert.ok(Object.values(state.windows).some(window => window.providers.selected?.compact));
   const usage = (await readFile(path.join(config, 'usage.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
@@ -197,10 +236,11 @@ try {
   const longHistory = [...oldHistory];
   for (let index = 0; index < 8; index++) longHistory.push({ role: 'assistant', content: `extra ${index}` }, { role: 'user', content: `next ${index}` });
   if (process.env.ROUND_GUARD_SLOW === '1') {
-    summaryDelay = 27000;
+    summaryDelay = Number(process.env.ROUND_GUARD_HOOK_BUDGET || 30000) < 3000 ? 1500 : 27000;
     const before = captures.length;
     const pending = await ask('responses', 'selected/model', longHistory, 'slow-summary');
     assert.equal(pending.status, 503, JSON.stringify(pending));
+    await delay(Math.max(100, summaryDelay - 700));
     const resumed = await ask('responses', 'selected/model', longHistory, 'slow-summary');
     assert.equal(resumed.status, 200, JSON.stringify(resumed));
     assert.equal(captures.slice(before).filter(row => row.body.instructions?.includes('Summarize this coding conversation')).length, 1);

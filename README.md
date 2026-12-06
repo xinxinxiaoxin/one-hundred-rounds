@@ -1,74 +1,57 @@
 # one hundred rounds
 
-A Magpie plugin that tracks conversation requests and starts compaction before a provider's 100-request limit. Select providers already configured in Magpie to cover their conversation models, including requests from main conversations and subagents.
+A Magpie plugin for long Codex and Claude Code tasks. On the providers you select, it signals the client to compact its conversation at an estimated **95 requests**. If the client keeps sending the old history, the plugin can summarize it at **97 requests**. Both main conversations and subagents can use it.
 
-The default thresholds are **95 requests for native client compaction** and **97 requests for plugin-generated summaries**. The settings page follows Magpie's light and dark themes.
+## Setup
 
-## Installation
-
-Add the GitHub repository from Magpie's plugin manager, or run the following command.
+Add the repository in Magpie's plugin manager or install it from the command line.
 
 ```sh
 magpie plugin add github:xinxinxiaoxin/one-hundred-rounds
 ```
 
-Open **one hundred rounds** in the sidebar, select the providers to protect, and save. The initial provider selection is empty. Provider selection covers all conversation models from each selected provider, including models added later.
+Open **one hundred rounds** in the sidebar, select the providers to protect, and save. The selection starts empty. Each selection covers that provider's current and future conversation models when the client uses OpenAI Responses or Anthropic Messages. The page reads provider names and IDs with Magpie's `providers:list` permission.
 
-The plugin reads the existing provider list through Magpie's `providers:list` permission. Provider credentials are managed by Magpie.
+Leave **Backup summary model** empty to summarize with the current model, or enter a full Magpie model ID such as `provider/model`. The chosen model receives the conversation content needed for the summary and can incur usage charges. It can also handle eligible native compaction requests on direct routes. Ordinary task requests keep their original routing.
 
-## Settings
+## When a conversation gets long
 
-| Setting | Default | Behavior |
-| --- | --- | --- |
-| Protection | Enabled | Applies protection to selected providers. |
-| Protected providers | Empty | Select providers from the existing Magpie provider list. |
-| Native compaction threshold | 95 requests | Sends a usage signal that prompts supported clients to compact. |
-| Summary fallback threshold | 97 requests | Summarizes older history if native compaction has not completed. |
-| Backup summary model | Empty | Uses the current model when empty, or an existing full model ID such as `provider/model`. |
+The plugin estimates requests from the window's recorded attempts and the assistant replies in the history. Continuing after a tool result counts as another request. Several tools requested in one assistant reply count as one reply. Magpie's internal routing retries can make the upstream count differ from the estimate.
 
-The backup model is configured on the plugin page and saved in the plugin's own settings. It can handle summary fallback and eligible native compaction requests. Conversation history sent for compaction is shared with that model and incurs model usage charges. The regular task continues with its original model.
+- **At 95**, the plugin raises the usage value sent to the client to prompt native compaction (`total_tokens` for Responses, `input_tokens` for Messages). The client may display this value. Magpie records the usage reported by the upstream.
+- **At 97**, fallback compaction replaces the older history with a summary and keeps at least the most recent 12 messages or items. It retains system and developer instructions and extends the retained history when needed to keep tool calls with their results. Later requests can reuse the summary while their original history prefix matches.
+- **After compaction**, the plugin counts from the retained history. A client that starts a new context window can continue the task in the same visible conversation. Subagents with distinguishable windows have separate counts. For Claude Code forks, the parent's agent-tool call ID can distinguish children with identical assignments. When the client omits branch information, matching tasks can share an initial estimate until a distinct tool call appears.
 
-## How it works
+## Routing and retries
 
-- Tracks requests per conversation window and adjusts the estimate using assistant and tool history. Tool continuations and failed client attempts contribute to the estimate. Magpie's internal provider retries are not counted individually.
-- At 95 requests, raises the usage value in successful client responses to trigger native compaction. Codex receives a `total_tokens` signal, while Claude receives an `input_tokens` signal. Magpie records actual upstream usage. Client usage displays may include the control value.
-- At 97 requests, summarizes older history through the local Magpie gateway. It keeps at least the latest 12 messages or items and extends the retained boundary to preserve tool calls with their results.
-- Reuses the saved summary when a client continues sending the original history. Native compaction starts a new counting window.
-- Applies protection when the actual upstream provider is selected, including ordinary routing through provider groups.
-- Tracks subagent windows independently where client identifiers and history allow it. Identical new subagent tasks may briefly share their initial count until their first tool call distinguishes them.
-- For directly selected provider models, a slow summary continues in the background for up to three minutes. The regular request receives a retryable HTTP 503 while it waits. Two consecutive summary failures return a specific error. A retry is allowed after one minute or after changing the backup model.
+For a directly selected `provider/model`, a slow summary can continue in the background for up to three minutes. If it outlasts the request hook, the client receives HTTP 503. A retry can pick up the same summary. On two consecutive summary failures, the plugin returns HTTP 400 with the reason. The client can try again after a minute or after the backup model changes.
 
-## Local data
+For `group/...` requests, Magpie chooses the provider during routing. When a selected member returns a successful reply with usage near the threshold, the plugin can prepare a summary of the history it received. Only that member can use the summary, and only on matching history. Group requests can proceed with full history when a member is new, its summary is pending or failed, or routing switches to a different member.
 
-State is stored in `~/.config/magpie/round-guard/state.json`, or under `$XDG_CONFIG_HOME/magpie/round-guard/state.json` when configured. It contains window counts, summary text, and timestamps for up to 512 windows. Summaries can contain task content.
+## Local data and pausing
 
-History-prefix digests match reusable summaries without storing full historical transcripts. Summary generation uses the local Magpie gateway and its existing authentication.
+Magpie's configuration directory contains `round-guard/state.json`, under `~/.config/magpie` by default or `$XDG_CONFIG_HOME/magpie` when set. It holds per-window counts, summary text and history-prefix digests. Summaries can include private task content. The store retains up to 512 recent windows when idle.
 
-Pausing protection or deselecting a provider resumes forwarding the history supplied by the client. Doing this during a long task can restore the original history and encounter the provider's request limit again.
+Turning off protection on the plugin page, or deselecting a provider, lets Magpie forward the history supplied by the client again. A long task can then reach the provider's limit. When protection resumes, a saved summary can be reused if the history still matches.
+
+## Limitations
+
+- **Provider counting.** The initial window uses the client's session metadata. After a successful fallback summary or a recognized new native window, the plugin can supply a new Responses `prompt_cache_key` or Messages `metadata.user_id` JSON `session_id`. An opaque `user_id` is preserved. The local 200-request tests counted these body fields. A service that counts by an HTTP session header, account or another identifier may keep its original count after compaction. The plugin has no write access to those headers.
+- **Raw passthrough.** In Magpie 0.1.5733, a local `passthrough: true` provider lost the client's `?beta=true`, session header and original JSON layout while this plugin was loaded. This also happened when only another provider was selected and when protection was paused on the plugin page. If a provider requires raw passthrough, disable this plugin in Magpie's plugin manager. Other active middleware can also affect passthrough. [Magpie plugin documentation](https://usemagpie.ai/docs/zh/plugins)
+- **Early upstream rejection.** In the tested Codex executor, a subagent that received an early HTTP 400 session-limit error stopped. Claude Code recovered from the tested Messages error after translation into a context error. Other status codes and streaming errors can behave differently.
+- **Client and model limits.** History available only as encrypted compaction data requires a compatible native compaction path. An exhausted retry budget or a summary model with insufficient context can stop the task. Live upstream counting, real-model summary quality and the complete desktop GUI and Cowork VM workflows remain unverified.
 
 ## Validation
+
+The 0.1.1 preview was exercised with Magpie 0.1.5733 on Windows. Each protocol completed 200 scripted requests. A Codex subagent completed 102 successful image reads and a Claude Code subagent completed 102 successful file reads. Both compacted during the run and delivered their unique results to their parents. The tests used local scripted upstreams. [Validation record](VALIDATION.md)
 
 ```sh
 npm test
 npm run test:host
 ```
 
-The host tests use isolated home and configuration directories, local scripted upstreams, and temporary ports. Artifacts are stored under `.sandbox/`. Set `ROUND_GUARD_MAGPIE` and `ROUND_GUARD_BUN` to override executable paths.
-
-Optional client tests run the locally installed Codex and Claude executors against the isolated gateway. Set `ROUND_GUARD_CODEX=1` or `ROUND_GUARD_CLAUDE=1` before running `npm run test:host`. Their executable paths can be set through `ROUND_GUARD_CODEX_BIN` and `ROUND_GUARD_CLAUDE_BIN`.
-
-Version 0.1.0 was tested with Magpie 0.1.5733, Codex 0.174.0-alpha.17, and the Claude Desktop bundled Claude Code 2.1.335 executor. Validation covered 200-request protocol sequences, repeated summary cycles, subagents completing 102 tool calls, slow summaries, bounded summary failures, provider selection, and settings persistence. [Validation record](VALIDATION.md)
-
-## Limitations
-
-- **Codex recovery after an upstream 100-request error remains unsupported.** In the tested version, a subagent stops after that error. The current public middleware API cannot resend the same failed request. The 95/97 thresholds depend on estimates and may not cover a provider that reaches its limit earlier.
-- Claude Code 2.1.335 recovered from a tested HTTP 400 request-limit error after the plugin translated it into a recognized context error. Recovery across other HTTP statuses and streaming errors remains unverified.
-- Provider groups support ordinary signaling and summaries for known selected providers. A newly encountered group member, provider failover, or a slow summary does not have the same forwarding-pause guarantee as a directly selected provider model.
-- Encrypted native compaction items require a compatible native compaction path. Summary-model failure, insufficient model context capacity, or an exhausted client retry budget can stop a task.
-- Validation used local scripted upstreams and desktop-bundled executors. Live provider counting, summary quality from real models, complete desktop GUI flows, and the Claude Cowork VM workflow remain unverified.
+The host test uses isolated home and configuration directories, temporary ports and local upstreams. Its artifacts are under `.sandbox/`. Set `ROUND_GUARD_MAGPIE` and `ROUND_GUARD_BUN` to override the executable paths. Set `ROUND_GUARD_CODEX=1` or `ROUND_GUARD_CLAUDE=1` to include a client executor. Override its path with `ROUND_GUARD_CODEX_BIN` or `ROUND_GUARD_CLAUDE_BIN`.
 
 ## License
 
-Released under the MIT License. Third-party attribution is included in a separate notice. [License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
-
-Plugin interfaces follow the official Magpie developer documentation. [Magpie plugin documentation](https://usemagpie.ai/docs/zh/plugins)
+[MIT License](LICENSE) | [Third-party notices](THIRD_PARTY_NOTICES.md)

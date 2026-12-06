@@ -1,6 +1,6 @@
 {
   "name": "one-hundred-rounds",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Per-provider request tracking and automatic conversation compaction for Magpie.",
@@ -16,7 +16,7 @@
   },
   "magpie": {
     "name": "one hundred rounds",
-    "summary": "Select existing providers and compact long conversations before their request limit.",
+    "summary": {"en": "Compact long conversations before the selected providers reach their request limit.", "zh": "为勾选的供应商提前压缩长对话。"},
     "hooks": "./counter.hooks.js",
     "middleware": "./guard.middleware.js",
     "page": {"title": "one hundred rounds", "file": "ui/index.html"},

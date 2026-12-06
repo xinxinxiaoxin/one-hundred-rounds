@@ -9,7 +9,7 @@ let options = {};
 
 function disclosure() {
   document.querySelector('#model-disclosure').textContent = backup.value.trim()
-    ? '原生压缩未生效时，会将待压缩的会话内容交给这个模型生成摘要，并产生调用费用。后续对话继续使用原模型。'
+    ? '接近轮次上限时，原生压缩和摘要兜底会将待压缩的会话内容交给这个模型，并产生调用费用。后续对话继续使用原模型。'
     : '摘要兜底使用当前主模型，压缩完成后继续当前任务。';
 }
 backup.addEventListener('input', disclosure);
