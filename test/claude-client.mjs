@@ -4,7 +4,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { compacting, textOf } from '../lib/policy.js';
+import { compacting } from '../lib/policy.js';
 
 function reply(res, body, content) {
   const message = { id: `msg_${randomUUID()}`, type: 'message', role: 'assistant', model: body.model, content, stop_reason: content.some(part => part.type === 'tool_use') ? 'tool_use' : 'end_turn', usage: { input_tokens: 100, output_tokens: 5 } };
@@ -43,14 +43,15 @@ export async function runClaude({ directory, base, env, setHandler }) {
   let recoveredFromLimit = false;
   const traffic = [];
   setHandler(async (req, res, body) => {
-    if (body.instructions?.includes('Summarize this coding conversation')) return false;
     if (!req.url.includes('/messages')) return false;
     try {
       const compact = compacting(body, { protocol: 'anthropic', path: req.url });
-      const isChild = textOf(body.system).includes('ROUNDGUARD_CLAUDE_WORKER');
+      const isChild = Boolean(req.headers['x-claude-code-agent-id']);
+      const key = JSON.parse(body.metadata.user_id).session_id;
+      assert.ok(key, 'Claude 请求缺少模拟上游用于限次的 session_id');
       if (isChild && JSON.stringify(body.messages).includes('SUMMARY_OK')) fallbackSeen = true;
-      traffic.push({ compact, child: isChild, count: body.messages?.length, metadata: body.metadata, agent: req.headers['x-claude-code-agent-id'], session: req.headers['x-claude-code-session-id'] });
-      if (!traffic.length || traffic.length === 1) await writeFile(path.join(directory, 'claude-tools.json'), JSON.stringify(body.tools, null, 2));
+      traffic.push({ key, compact, child: isChild, count: body.messages?.length, metadata: body.metadata, agent: req.headers['x-claude-code-agent-id'], session: req.headers['x-claude-code-session-id'] });
+      if (traffic.length === 1) await writeFile(path.join(directory, 'claude-tools.json'), JSON.stringify(body.tools, null, 2));
       if (compact) {
         compactions++;
         if (limitSent && steps === 35) recoveredFromLimit = true;
@@ -103,6 +104,9 @@ export async function runClaude({ directory, base, env, setHandler }) {
   const notifications = output.trim().split('\n').map(line => JSON.parse(line));
   assert.ok(childDone && notifications.some(item => item.subtype === 'task_notification' && item.status === 'completed' && item.summary?.includes(childResult)), '未收到客户端产生的子代理完成通知。' + output.slice(-3000));
   assert.ok(parentReceived, '父模型收到的上下文缺少子代理的唯一结果');
+  const parentKeys = new Set(traffic.filter(row => !row.child).map(row => row.key));
+  const childKeys = new Set(traffic.filter(row => row.child).map(row => row.key));
+  assert.ok(parentKeys.size && childKeys.size && [...childKeys].every(key => !parentKeys.has(key)), 'Claude 父子代理共用了上游计数窗口');
   assert.ok(compactions > 0 || fallbackSeen, 'Claude 子代理未完成压缩');
   if (process.env.ROUND_GUARD_EARLY_ERROR === '1') assert.ok(recoveredFromLimit, '提前达限后没有压缩恢复');
   console.log(`PASS Claude桌面内置执行器: 子代理${steps - 1}次工具续接、原生压缩${compactions}次、插件摘要${fallbackSeen ? '已生效' : '未触发'}、结果交回父会话`);

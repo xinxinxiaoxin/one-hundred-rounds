@@ -1,0 +1,57 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { watchCatalog } from '../lib/page-catalog.mjs';
+
+async function snapshot(folder, id, matches) {
+  for (let attempt = 0; attempt < 120; attempt++) {
+    const bytes = await readFile(join(folder, `${id}.json`), 'utf8').catch(() => null);
+    if (bytes) {
+      const value = JSON.parse(bytes);
+      if (matches(value)) return value;
+    }
+    await delay(30);
+  }
+  assert.fail('The catalog snapshot was not updated');
+}
+
+test('independent Magpie configurations sharing a local checkout publish separate enabled catalogs', async t => {
+  const work = await mkdtemp(join(tmpdir(), 'round-guard-page-'));
+  const folder = join(work, 'assets');
+  const first = '1'.repeat(32);
+  const second = '2'.repeat(32);
+  async function start(id, initial) {
+    const config = join(work, id);
+    await mkdir(config);
+    const file = join(config, 'providers.json');
+    await writeFile(file, initial);
+    const catalog = watchCatalog(id, { folder, config, read: async () => ({ models: [{ id: await readFile(file, 'utf8') }], providers: [] }) });
+    t.after(() => catalog.close());
+    return file;
+  }
+  const file = await start(first, 'first/model');
+  await start(second, 'second/model');
+  await snapshot(folder, first, row => row.models[0].id === 'first/model');
+  await snapshot(folder, second, row => row.models[0].id === 'second/model');
+  await writeFile(file, 'first/updated');
+  await snapshot(folder, first, row => row.models[0].id === 'first/updated');
+  assert.equal(JSON.parse(await readFile(join(folder, `${second}.json`))).models[0].id, 'second/model');
+});
+
+test('a late-starting gateway recovers the catalog without a settings write', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'round-guard-page-'));
+  const id = '3'.repeat(32);
+  let ready = false;
+  const catalog = watchCatalog(id, { folder, config: folder, read: async () => {
+    if (!ready) throw new Error('fixture gateway offline');
+    return { providers: [], models: [] };
+  } });
+  t.after(() => catalog.close());
+  await snapshot(folder, id, row => row.error);
+  ready = true;
+  const recovered = await snapshot(folder, id, row => Array.isArray(row.models));
+  assert.deepEqual(recovered.providers, []);
+});

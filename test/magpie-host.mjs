@@ -49,7 +49,6 @@ const upstream = http.createServer(async (req, res) => {
     const body = JSON.parse(Buffer.concat(chunks).toString());
     captures.push({ body, path: req.url, headers: req.headers });
     assert.equal(body._magpie_round_guard, undefined, '插件内部标记不得发给供应商');
-    if (clientHandler && await clientHandler(req, res, body)) return;
     const summary = body.instructions?.includes('Summarize this coding conversation');
     if (summary && summaryDelay) await delay(summaryDelay);
     let session = body.prompt_cache_key;
@@ -58,13 +57,14 @@ const upstream = http.createServer(async (req, res) => {
     }
     const key = `${req.url}/${body.model}/${session}`;
     if (session && !summary) sessionCounts.set(key, (sessionCounts.get(key) || 0) + 1);
-    const exhausted = session && sessionCounts.get(key) > 100;
+    const exhausted = session && !summary && sessionCounts.get(key) > 100;
     if (exhausted) rejectedAtLimit++;
     const limit = exhausted || JSON.stringify(body.input || body.messages).includes('FIXTURE_LIMIT_ERROR');
     if (limit || (summary && summaryFailure)) {
       res.writeHead(400, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ error: { type: 'invalid_request_error', code: 'session_limit', message: 'This session has reached the limit of 100 requests. Please compact your conversation.' } }));
     }
+    if (!summary && clientHandler && await clientHandler(req, res, body)) return;
     if (req.url.includes('/messages')) {
       const message = { id: `msg_${randomUUID()}`, type: 'message', role: 'assistant', model: body.model, content: [{ type: 'text', text: 'OK' }], stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 5 } };
       if (body.stream) {
@@ -103,7 +103,6 @@ const config = path.join(directory, 'config/magpie');
 const testHome = path.join(directory, 'home');
 const port = await freePort();
 const webPort = await freePort();
-const pagePort = await freePort();
 const upstreamPort = await listen(upstream);
 const env = {
   SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, SystemDrive: process.env.SystemDrive,
@@ -119,14 +118,14 @@ let gateway;
 let log = '';
 const base = `http://127.0.0.1:${port}`;
 
-async function ask(protocol, model, items, session, stream = false, subagent = false) {
+async function ask(protocol, model, items, session, stream = false) {
   const body = protocol === 'responses'
     ? { model, input: items, stream, prompt_cache_key: session }
     : { model, messages: items, stream, max_tokens: 1024, metadata: { user_id: JSON.stringify({ device_id: 'fixture', session_id: session }) } };
   const response = await fetch(`${base}/v1/${protocol === 'responses' ? 'responses' : 'messages'}`, {
     method: 'POST', headers: {
       'content-type': 'application/json', authorization: `Bearer magpie-${protocol === 'responses' ? 'codex' : 'claude'}`,
-      'x-magpie-session': session, ...(subagent ? { 'x-claude-code-agent-id': session, 'x-openai-subagent': 'true' } : {}),
+      'x-magpie-session': session,
     }, body: JSON.stringify(body), signal: AbortSignal.timeout(40000),
   });
   const raw = await response.text();
@@ -143,10 +142,10 @@ try {
     models: ['model'], contexts: { model: 200000 }, passErrors: true,
   })) });
   assert.ok((await cli('data')).includes(config), '独立配置目录未生效');
-  await cli('plugin', 'add', root);
-  const installed = JSON.parse(await readFile(path.join(config, 'plugins.json'), 'utf8'));
-  installed.plugins[0].options = { enabled: true, providers: ['selected'], roundLimit: 95, fallbackAt: 97, backupModel: 'backup/model', gatewayTimeoutMs: Number(process.env.ROUND_GUARD_HOOK_BUDGET || 30000), pagePort };
-  await json(path.join(config, 'plugins.json'), installed);
+  await json(path.join(config, 'plugins.json'), { plugins: [{ spec: root, options: {
+    enabled: true, providers: ['selected'], roundLimit: 95, fallbackAt: 97, backupModel: 'backup/model',
+    gatewayTimeoutMs: Number(process.env.ROUND_GUARD_HOOK_BUDGET || 30000),
+  } }] });
   gateway = spawn(magpie, ['serve', `--web=127.0.0.1:${webPort}`], { cwd: directory, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   for (const stream of [gateway.stdout, gateway.stderr]) stream.on('data', chunk => { log = (log + chunk).slice(-15000); });
   for (let i = 0; i < 150; i++) {
@@ -169,7 +168,7 @@ try {
     let lastKey;
     for (let count = 1; count <= 200; count++) {
       const before = captures.length;
-      const result = await ask(protocol, 'selected/model', items, session, count >= 95, protocol === 'anthropic');
+      const result = await ask(protocol, 'selected/model', items, session, count >= 95);
       assert.equal(result.status, 200, JSON.stringify(result));
       const upstreamBody = captures.at(-1).body;
       const upstreamKey = protocol === 'responses' ? upstreamBody.prompt_cache_key : JSON.parse(upstreamBody.metadata.user_id).session_id;
@@ -268,6 +267,7 @@ try {
     await runClaude({ directory, base, env, setHandler: handler => { clientHandler = handler; } });
     clientHandler = undefined;
   }
+  assert.equal(rejectedAtLimit, 1, '只有未启用保护的对照会话应超过模拟上游的100次限额');
   await writeFile(path.join(directory, 'result.json'), JSON.stringify({ passed: true, captures: captures.length, gateway: base, web: `http://127.0.0.1:${webPort}`, at: new Date().toISOString() }, null, 2));
   console.log(`Evidence ${directory}`);
   if (process.env.ROUND_GUARD_PREVIEW === '1') {
@@ -275,7 +275,7 @@ try {
     await new Promise(resolve => process.once('SIGINT', resolve));
   }
 } catch (error) {
-  console.error(log);
+  console.error(log.replaceAll(env.MAGPIE_WEB_KEY, '<redacted>'));
   throw error;
 } finally {
   await writeFile(path.join(directory, 'host.log'), log);

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { MARKER, optionsOf, handles, directProviderOf, hookWaitMs, compacting, historyReplies, windowIdentity, nativeWindowSession, itemsOf, markerFrom } from './lib/policy.js';
+import { MARKER, optionsOf, handles, directProviderOf, hookWaitMs, compacting, historyReplies, windowIdentity, itemsOf, markerFrom } from './lib/policy.js';
 import { createStore, digest } from './lib/state.mjs';
 import { modelContext, summarize, matchesSummary, applySummary, summaryPrefix } from './lib/compact.mjs';
 import { createSummaryJobs } from './lib/summary-jobs.mjs';
@@ -38,15 +38,20 @@ function paused(body, message = 'one hundred rounds 正在准备会话摘要，�
   return { ...body, [MARKER]: { hold: { status, message } } };
 }
 
-function patchFor(state, items, protocol) {
-  const changed = state.compact && !matchesSummary(items, state.compact);
-  const compact = changed ? undefined : state.compact;
-  const effective = compact ? applySummary(items, compact) : items;
+function matchingState(state, items) {
+  if (state.compact && !matchesSummary(items, state.compact)) {
+    return { requests: 0, model: state.model, upstreamSession: randomUUID() };
+  }
+  return state;
+}
+
+function patchFor(state, items, protocol, historyCount) {
+  const effective = state.compact ? applySummary(items, state.compact) : undefined;
   return {
-    requests: Math.max(changed ? 0 : state.requests, countReplies(effective, protocol)),
-    items: compact ? effective : undefined,
-    session: changed ? undefined : state.upstreamSession,
-    compacted: Boolean(compact),
+    requests: Math.max(state.requests, effective ? countReplies(effective, protocol) : historyCount),
+    items: effective,
+    session: state.upstreamSession,
+    compacted: Boolean(state.compact),
   };
 }
 
@@ -94,18 +99,15 @@ export async function onRequest(body, ctx) {
       if (signal.aborted) return hold;
       const original = itemsOf(body, ctx.protocol);
       const native = compacting(body, ctx);
-      const mark = { key, native, providers: options.providers, requests: historyReplies(body, ctx.protocol) + 1, roundLimit: options.roundLimit, fallbackAt: options.fallbackAt, patches: {}, context: 0, directProvider };
+      const historyCount = historyReplies(body, ctx.protocol);
+      const mark = { key, native, providers: options.providers, requests: historyCount + 1, roundLimit: options.roundLimit, fallbackAt: options.fallbackAt, patches: {}, context: 0, directProvider };
       if (directProvider) {
-        const state = window.providers[directProvider] ||= { requests: historyReplies(body, ctx.protocol), model: body.model };
-        if (state.compact && !matchesSummary(original, state.compact)) {
-          delete state.compact;
-          state.requests = historyReplies(body, ctx.protocol);
-          delete state.upstreamSession;
-          delete state.failures;
-          delete state.error;
-        }
-        state.upstreamSession ||= nativeWindowSession(body, ctx, digest);
-        let patch = patchFor(state, original, ctx.protocol);
+        const previous = window.providers[directProvider] || { requests: 0, model: body.model };
+        const state = matchingState(previous, original);
+        window.providers[directProvider] = state;
+        // Clients can send their parent's session ID on independent child windows.
+        state.upstreamSession ||= randomUUID();
+        let patch = patchFor(state, original, ctx.protocol, historyCount);
         if (!native) {
           if (patch.requests + 1 >= options.fallbackAt) {
             const summaryModel = options.backupModel || body.model;
@@ -119,10 +121,10 @@ export async function onRequest(body, ctx) {
               return paused(body, `one hundred rounds 摘要失败。${state.error}`, state.failures >= 2 ? 400 : 503);
             }
             acceptSummary(state, result.summary, original, ctx.protocol);
-            patch = patchFor(state, original, ctx.protocol);
+            patch = patchFor(state, original, ctx.protocol, historyCount);
           }
           patch.requests++;
-        } else if (options.backupModel && (window.failed || state.requests >= options.roundLimit)) {
+        } else if (options.backupModel && (window.failed || patch.requests >= options.roundLimit)) {
           mark.backupModel = options.backupModel;
         }
         mark.patches[directProvider] = patch;
@@ -130,13 +132,11 @@ export async function onRequest(body, ctx) {
       } else {
         // Only prepare summaries after a selected group member actually answers.
         mark.sequence = ++window.requests;
-        const nativeSession = nativeWindowSession(body, ctx, digest);
         for (const id of options.providers) {
-          const state = window.providers[id];
-          if (!state && !nativeSession) continue;
-          const patch = patchFor(state || { requests: 0 }, original, ctx.protocol);
-          patch.session ||= nativeSession;
-          patch.previousSession = state?.upstreamSession;
+          const state = window.providers[id] ||= { requests: 0 };
+          state.upstreamSession ||= randomUUID();
+          const patch = patchFor(matchingState(state, original), original, ctx.protocol, historyCount);
+          patch.previousSession = state.upstreamSession;
           patch.requests++;
           mark.patches[id] = patch;
         }

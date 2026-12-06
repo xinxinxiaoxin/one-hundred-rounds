@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { digest } from '../lib/state.mjs';
-import { CLAUDE_COMPACT, CODEX_COMPACT, MARKER, compacting, directProviderOf, handles, nativeWindowSession, optionsOf, stableClaudeItem, windowIdentity } from '../lib/policy.js';
+import { CLAUDE_COMPACT, CODEX_COMPACT, MARKER, compacting, directProviderOf, handles, optionsOf, stableClaudeItem, windowIdentity } from '../lib/policy.js';
 import * as guard from '../guard.middleware.js';
 
 const options = optionsOf({ providers: ['selected'] });
@@ -98,24 +97,16 @@ test('only protocol cache hints are volatile, including on nested tool-result co
   assert.deepEqual(stableClaudeItem(nested).content[0].content, [{ type: 'text', text: 'OK' }]);
 });
 
-test('recognized client continuations renew the upstream session exactly once per window', () => {
+test('Codex and Claude continuation history identifies the next window', () => {
   const codex = { protocol: 'responses', session: 'parent' };
   const codexBody = n => ({ client_metadata: { 'x-codex-window-id': `thread:${n}` } });
-  assert.equal(nativeWindowSession(codexBody(0), codex, digest), undefined);
-  const first = nativeWindowSession(codexBody(1), codex, digest);
-  assert.match(first, /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/);
-  assert.equal(nativeWindowSession({ ...codexBody(1), input: [user('Another request')] }, codex, digest), first);
-  assert.notEqual(nativeWindowSession(codexBody(2), codex, digest), first);
+  assert.notEqual(windowIdentity(codexBody(0), codex), windowIdentity(codexBody(1), codex));
   const continuation = 'This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n';
   const window = summary => ({ messages: [user([{ type: 'text', text: continuation + summary }])] });
   const initial = { messages: [user('Read the fixture'), tool('first')] };
-  assert.equal(nativeWindowSession(initial, claude, digest), undefined);
-  assert.equal(nativeWindowSession({ messages: [...initial.messages, user(continuation + 'quoted')] }, claude, digest), undefined);
-  const continued = window('Progress A');
-  const second = nativeWindowSession(continued, claude, digest);
-  assert.ok(second);
-  assert.equal(nativeWindowSession({ messages: [...continued.messages, tool('next'), result('next')] }, claude, digest), second);
-  assert.notEqual(nativeWindowSession(window('Progress B'), claude, digest), second);
+  assert.equal(windowIdentity(initial, claude), windowIdentity({ messages: [...initial.messages, user(continuation + 'quoted')] }, claude));
+  assert.notEqual(windowIdentity(initial, claude), windowIdentity(window('Progress A'), claude));
+  assert.notEqual(windowIdentity(window('Progress A'), claude), windowIdentity(window('Progress B'), claude));
 });
 
 test('native summaries patch the selected provider and explicit backup only', () => {

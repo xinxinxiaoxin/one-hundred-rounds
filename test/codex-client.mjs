@@ -52,8 +52,7 @@ wire_api = "responses"
 experimental_bearer_token = "magpie-codex"
 supports_websockets = false
 `);
-  let parent;
-  let child;
+  let spawned = false;
   let steps = 0;
   let compactions = 0;
   let childDone = false;
@@ -67,10 +66,9 @@ supports_websockets = false
   let recoveredFromLimit = false;
   const traffic = [];
   setHandler(async (req, res, body) => {
-    if (body.instructions?.includes('Summarize this coding conversation')) return false;
     try {
-      const key = body.prompt_cache_key || req.headers.session_id;
-      parent ||= key;
+      const key = body.prompt_cache_key;
+      assert.ok(key, 'Codex 请求缺少模拟上游用于限次的 prompt_cache_key');
       const text = JSON.stringify(body.input);
       const tools = toolsOf(body);
       for (const item of body.input || []) {
@@ -90,13 +88,12 @@ supports_websockets = false
         limitSent = true;
         res.writeHead(400, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: { code: 'session_limit', message: 'This session has reached the limit of 100 requests. Please compact your conversation.' } }));
-      } else if (!isChild && !child) {
+      } else if (!isChild && !spawned) {
         const spawnTool = tools.find(tool => /(^|__)spawn_agent$/.test(tool.name));
         if (!spawnTool) await writeFile(path.join(directory, 'codex-tools.json'), JSON.stringify(tools, null, 2));
-        child = 'starting';
+        spawned = true;
         reply(res, body, [call(spawnTool, { message: 'ROUNDGUARD_CHILD. Run read-only fixture steps until the fixture returns its final result, then return it.', fork_context: false })]);
       } else if (isChild) {
-        child = key;
         if (steps++ < 102) {
           const tool = tools.find(tool => /(^|__)view_image$/.test(tool.name));
           const imageCall = call(tool, { path: imagePaths[steps - 1] });
@@ -139,6 +136,9 @@ supports_websockets = false
   assert.equal(code, 0, stderr.slice(-2000) + output.slice(-3000));
   assert.ok(childDone && parentReceived && output.includes(childResult), '父会话未实际收到子代理的唯一结果。' + output.slice(-4000));
   assert.equal(receivedImages.size, 102, '客户端返回成功图片的不同调用数');
+  const parentKeys = new Set(traffic.filter(row => !row.subagent).map(row => row.key));
+  const childKeys = new Set(traffic.filter(row => row.subagent).map(row => row.key));
+  assert.ok(parentKeys.size && childKeys.size && [...childKeys].every(key => !parentKeys.has(key)), 'Codex 父子代理共用了上游计数窗口');
   assert.ok(compactions > 0, '子代理没有进入原生压缩');
   if (process.env.ROUND_GUARD_EARLY_ERROR === '1') assert.ok(recoveredFromLimit, '提前达限后没有压缩恢复');
   console.log(`PASS Codex执行器: 子代理${steps - 1}次工具续接、${compactions}次原生压缩、结果交回父会话`);

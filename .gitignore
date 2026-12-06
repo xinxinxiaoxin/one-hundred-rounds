@@ -1,4 +1,5 @@
 .work/
 .sandbox/
+/ui/.round-guard-catalog/
 *.tgz
 node_modules/
