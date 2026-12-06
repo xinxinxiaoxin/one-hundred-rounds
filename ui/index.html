@@ -19,7 +19,12 @@
         <section aria-labelledby="providers-title">
           <h2 id="providers-title">保护的供应商</h2>
           <p class="muted">勾选后覆盖该供应商的全部对话模型，包含以后新增的模型。</p>
-          <div id="providers" class="list"><p class="empty">正在读取供应商…</p></div>
+          <details id="provider-picker" class="list picker">
+            <summary><span><strong id="provider-count">正在读取供应商…</strong><span id="provider-selection" class="muted selection-preview"></span></span><span class="muted picker-action"><span class="when-closed">展开选择</span><span class="when-open">收起</span></span></summary>
+            <div class="picker-tools"><input id="provider-search" type="search" placeholder="搜索供应商名称或 ID" aria-label="搜索供应商"></div>
+            <div id="providers" class="provider-list"></div>
+            <p id="provider-empty" class="empty muted" hidden></p>
+          </details>
         </section>
         <section aria-labelledby="compact-title">
           <h2 id="compact-title">自动压缩</h2>
@@ -28,14 +33,17 @@
             <div class="row"><div><strong>摘要兜底</strong><p class="muted">仍未完成原生压缩时，生成摘要并保留最近的工具结果。</p></div><span class="value">第 97 轮</span></div>
           </div>
           <label class="model-label" for="backup-model">备用摘要模型</label>
-          <input id="backup-model" type="text" spellcheck="false" autocomplete="off" placeholder="跟随主模型" aria-describedby="model-help model-disclosure">
-          <p id="model-help" class="muted">可留空，或从喜鹊模型列表复制完整 ID，例如 provider/model。</p>
+          <div class="model-controls">
+            <input id="model-search" type="search" placeholder="搜索供应商或模型" aria-label="搜索备用摘要模型" disabled>
+            <select id="backup-model" aria-describedby="model-help model-disclosure" disabled><option value="">跟随主模型</option></select>
+          </div>
+          <div class="model-help-row"><p id="model-help" class="muted" aria-live="polite">正在读取本地模型…</p><button id="refresh-models" type="button" class="text-button">刷新列表</button></div>
           <p id="model-disclosure" class="notice">摘要兜底使用当前主模型，压缩完成后继续当前任务。</p>
         </section>
         <div class="footer"><p id="status" role="status" aria-live="polite"></p><button id="save" type="button">保存设置</button></div>
       </fieldset>
     </div>
-    <p class="footnote muted">轮次由插件根据请求和历史估算。原生压缩未响应时，摘要会增加一次模型调用。</p>
+    <p class="footnote muted">轮次根据当前上下文中的历史回复和已记录的请求估算。接手已有对话会计入带过来的历史，压缩后按保留的历史继续计算。</p>
   </main>
 </body>
 </html>

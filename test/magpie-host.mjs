@@ -103,6 +103,7 @@ const config = path.join(directory, 'config/magpie');
 const testHome = path.join(directory, 'home');
 const port = await freePort();
 const webPort = await freePort();
+const pagePort = await freePort();
 const upstreamPort = await listen(upstream);
 const env = {
   SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, SystemDrive: process.env.SystemDrive,
@@ -144,7 +145,7 @@ try {
   assert.ok((await cli('data')).includes(config), '独立配置目录未生效');
   await cli('plugin', 'add', root);
   const installed = JSON.parse(await readFile(path.join(config, 'plugins.json'), 'utf8'));
-  installed.plugins[0].options = { enabled: true, providers: ['selected'], roundLimit: 95, fallbackAt: 97, backupModel: 'backup/model', gatewayTimeoutMs: Number(process.env.ROUND_GUARD_HOOK_BUDGET || 30000) };
+  installed.plugins[0].options = { enabled: true, providers: ['selected'], roundLimit: 95, fallbackAt: 97, backupModel: 'backup/model', gatewayTimeoutMs: Number(process.env.ROUND_GUARD_HOOK_BUDGET || 30000), pagePort };
   await json(path.join(config, 'plugins.json'), installed);
   gateway = spawn(magpie, ['serve', `--web=127.0.0.1:${webPort}`], { cwd: directory, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   for (const stream of [gateway.stdout, gateway.stderr]) stream.on('data', chunk => { log = (log + chunk).slice(-15000); });

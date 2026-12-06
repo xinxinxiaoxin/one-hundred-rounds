@@ -12,7 +12,7 @@ magpie plugin add github:xinxinxiaoxin/one-hundred-rounds
 
 Open **one hundred rounds** in the sidebar, select the providers to protect, and save. The selection starts empty. Each selection covers that provider's current and future conversation models when the client uses OpenAI Responses or Anthropic Messages. The page reads provider names and IDs with Magpie's `providers:list` permission.
 
-Leave **Backup summary model** empty to summarize with the current model, or enter a full Magpie model ID such as `provider/model`. The chosen model receives the conversation content needed for the summary and can incur usage charges. It can also handle eligible native compaction requests on direct routes. Ordinary task requests keep their original routing.
+Leave **Backup summary model** set to **Follow the current model** to summarize with the current model, or choose an installed Magpie model from the searchable, provider-grouped list. The local catalog is read without accessing account credentials. The chosen model receives the conversation content needed for the summary and can incur usage charges. It can also handle eligible native compaction requests on direct routes. Ordinary task requests keep their original routing.
 
 ## When a conversation gets long
 
@@ -21,6 +21,7 @@ The plugin estimates requests from the window's recorded attempts and the assist
 - **At 95**, the plugin raises the usage value sent to the client to prompt native compaction (`total_tokens` for Responses, `input_tokens` for Messages). The client may display this value. Magpie records the usage reported by the upstream.
 - **At 97**, fallback compaction replaces the older history with a summary and keeps at least the most recent 12 messages or items. It retains system and developer instructions and extends the retained history when needed to keep tool calls with their results. Later requests can reuse the summary while their original history prefix matches.
 - **After compaction**, the plugin counts from the retained history. A client that starts a new context window can continue the task in the same visible conversation. Subagents with distinguishable windows have separate counts. For Claude Code forks, the parent's agent-tool call ID can distinguish children with identical assignments. When the client omits branch information, matching tasks can share an initial estimate until a distinct tool call appears.
+- **When work resumes mid-conversation**, available assistant replies in the request history contribute to the initial estimate. A handoff that starts with only a continuation summary cannot recover requests absent from the client's history.
 
 ## Routing and retries
 
@@ -34,6 +35,8 @@ Magpie's configuration directory contains `round-guard/state.json`, under `~/.co
 
 Turning off protection on the plugin page, or deselecting a provider, lets Magpie forward the history supplied by the client again. A long task can then reach the provider's limit. When protection resumes, a saved summary can be reused if the history still matches.
 
+The provider selector starts collapsed, shows the saved selection, and offers search in a scrollable list. The backup model picker reads Magpie's local model catalogs through a plugin service bound to `127.0.0.1:3496`. Magpie Web proxies that service for remote browsers. Its model endpoint returns model IDs and names, and requires a local page token stored in `round-guard/page-token`. Set the plugin option `pagePort` to another free port if needed. Provider selections and the backup model continue to use Magpie's own options storage.
+
 ## Limitations
 
 - **Provider counting.** The initial window uses the client's session metadata. After a successful fallback summary or a recognized new native window, the plugin can supply a new Responses `prompt_cache_key` or Messages `metadata.user_id` JSON `session_id`. An opaque `user_id` is preserved. The local 200-request tests counted these body fields. A service that counts by an HTTP session header, account or another identifier may keep its original count after compaction. The plugin has no write access to those headers.
@@ -42,6 +45,8 @@ Turning off protection on the plugin page, or deselecting a provider, lets Magpi
 - **Client and model limits.** History available only as encrypted compaction data requires a compatible native compaction path. An exhausted retry budget or a summary model with insufficient context can stop the task. Live upstream counting, real-model summary quality and the complete desktop GUI and Cowork VM workflows remain unverified.
 
 ## Validation
+
+The 0.1.2 settings page was exercised in isolated Magpie Web with 43 providers and 1,203 models. Provider filtering, model selection, persistence, and preservation of a saved model missing from the catalog were checked. Dark layouts were inspected at 1,100, 600, and 420 pixels. The local page service also has tests for catalog compatibility, access checks, and host restarts that temporarily retain the previous port.
 
 The 0.1.1 preview was exercised with Magpie 0.1.5733 on Windows. Each protocol completed 200 scripted requests. A Codex subagent completed 102 successful image reads and a Claude Code subagent completed 102 successful file reads. Both compacted during the run and delivered their unique results to their parents. The tests used local scripted upstreams. [Validation record](VALIDATION.md)
 

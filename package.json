@@ -1,15 +1,16 @@
 {
   "name": "one-hundred-rounds",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
+  "main": "./index.mjs",
   "description": "Per-provider request tracking and automatic conversation compaction for Magpie.",
   "license": "MIT",
   "repository": {"type": "git", "url": "git+https://github.com/xinxinxiaoxin/one-hundred-rounds.git"},
   "homepage": "https://github.com/xinxinxiaoxin/one-hundred-rounds#readme",
   "bugs": {"url": "https://github.com/xinxinxiaoxin/one-hundred-rounds/issues"},
-  "keywords": ["magpie-plugin", "codex", "claude", "context-compaction"],
-  "files": ["counter.hooks.js", "guard.middleware.js", "lib", "ui", "README.md", "VALIDATION.md", "LICENSE", "THIRD_PARTY_NOTICES.md"],
+  "keywords": ["magpie-plugin", "magpie-page", "codex", "claude", "context-compaction"],
+  "files": ["index.mjs", "counter.hooks.js", "guard.middleware.js", "lib", "ui", "README.md", "VALIDATION.md", "LICENSE", "THIRD_PARTY_NOTICES.md"],
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "test:host": "node test/magpie-host.mjs"
@@ -19,7 +20,7 @@
     "summary": {"en": "Compact long conversations before the selected providers reach their request limit.", "zh": "为勾选的供应商提前压缩长对话。"},
     "hooks": "./counter.hooks.js",
     "middleware": "./guard.middleware.js",
-    "page": {"title": "one hundred rounds", "file": "ui/index.html"},
+    "page": {"title": "one hundred rounds", "file": "ui/index.html", "service": {"port": 3496, "option": "pagePort"}},
     "permissions": ["providers:list"],
     "options": {
       "enabled": true,
