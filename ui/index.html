@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>one hundred rounds</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="_magpie/bridge.js"></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div><h1>one hundred rounds</h1><p class="muted">为长任务提前压缩上下文，让主会话和子代理继续工作。</p></div>
+      <label class="switch"><input id="enabled" type="checkbox" role="switch" checked><span>启用保护</span></label>
+    </header>
+    <div id="settings" aria-busy="true">
+      <fieldset id="fields" disabled>
+        <section aria-labelledby="providers-title">
+          <h2 id="providers-title">保护的供应商</h2>
+          <p class="muted">勾选后覆盖该供应商的全部对话模型，包含以后新增的模型。</p>
+          <div id="providers" class="list"><p class="empty">正在读取供应商…</p></div>
+        </section>
+        <section aria-labelledby="compact-title">
+          <h2 id="compact-title">自动压缩</h2>
+          <div class="list">
+            <div class="row"><div><strong>提前压缩</strong><p class="muted">按会话分别计数，工具调用后的续跑也会计入。</p></div><span class="value">第 95 轮</span></div>
+            <div class="row"><div><strong>摘要兜底</strong><p class="muted">仍未完成原生压缩时，生成摘要并保留最近的工具结果。</p></div><span class="value">第 97 轮</span></div>
+          </div>
+          <label class="model-label" for="backup-model">备用摘要模型</label>
+          <input id="backup-model" type="text" spellcheck="false" autocomplete="off" placeholder="跟随主模型" aria-describedby="model-help model-disclosure">
+          <p id="model-help" class="muted">可留空，或从喜鹊模型列表复制完整 ID，例如 provider/model。</p>
+          <p id="model-disclosure" class="notice">摘要兜底使用当前主模型，压缩完成后继续当前任务。</p>
+        </section>
+        <div class="footer"><p id="status" role="status" aria-live="polite"></p><button id="save" type="button">保存设置</button></div>
+      </fieldset>
+    </div>
+    <p class="footnote muted">轮次由插件根据请求和历史估算。原生压缩未响应时，摘要会增加一次模型调用。</p>
+  </main>
+</body>
+</html>

@@ -1,0 +1,4 @@
+.work/
+.sandbox/
+*.tgz
+node_modules/

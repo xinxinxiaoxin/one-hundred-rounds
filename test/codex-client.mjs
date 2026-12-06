@@ -1,0 +1,126 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { compacting, textOf } from '../lib/policy.js';
+
+function toolsOf(body) {
+  return (body.tools || []).flatMap(tool => tool.type === 'namespace' ? tool.tools.map(entry => ({ ...entry, namespace: tool.name })) : [tool]);
+}
+
+function call(tool, args) {
+  assert.ok(tool, '客户端没有提供所需的工具');
+  return { type: 'function_call', id: `fc_${randomUUID()}`, call_id: `call_${randomUUID()}`, name: tool.name, ...(tool.namespace ? { namespace: tool.namespace } : {}), arguments: JSON.stringify(args), status: 'completed' };
+}
+
+function reply(res, body, output) {
+  const response = { id: `resp_${randomUUID()}`, object: 'response', status: 'completed', model: body.model, output, usage: { input_tokens: 100, output_tokens: 5, total_tokens: 105 } };
+  const events = [{ type: 'response.created', response: { ...response, status: 'in_progress', output: [] } }];
+  output.forEach((item, output_index) => {
+    events.push({ type: 'response.output_item.added', output_index, item });
+    if (item.type === 'function_call') events.push({ type: 'response.function_call_arguments.done', output_index, item_id: item.id, arguments: item.arguments });
+    else events.push({ type: 'response.output_text.delta', output_index, content_index: 0, delta: item.content[0].text });
+    events.push({ type: 'response.output_item.done', output_index, item });
+  });
+  events.push({ type: 'response.completed', response });
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  res.end(events.map((event, sequence_number) => `event: ${event.type}\ndata: ${JSON.stringify({ ...event, sequence_number })}\n\n`).join(''));
+}
+
+const message = text => ({ id: `msg_${randomUUID()}`, type: 'message', role: 'assistant', status: 'completed', phase: 'final_answer', content: [{ type: 'output_text', text, annotations: [] }] });
+
+export async function runCodex({ directory, base, env, setHandler }) {
+  const clientHome = path.join(directory, 'codex-home');
+  const work = path.join(directory, 'client-work');
+  await mkdir(clientHome);
+  await mkdir(work);
+  await writeFile(path.join(clientHome, 'config.toml'), `model = "selected/model"
+model_provider = "fixture"
+approval_policy = "never"
+sandbox_mode = "read-only"
+model_context_window = 200000
+model_auto_compact_token_limit = 190000
+[model_providers.fixture]
+name = "Fixture"
+base_url = "${base}/v1"
+wire_api = "responses"
+experimental_bearer_token = "magpie-codex"
+supports_websockets = false
+`);
+  let parent;
+  let child;
+  let steps = 0;
+  let compactions = 0;
+  let childDone = false;
+  let agentId;
+  let failure;
+  let limitSent = false;
+  let recoveredFromLimit = false;
+  const traffic = [];
+  setHandler(async (req, res, body) => {
+    if (body.instructions?.includes('Summarize this coding conversation')) return false;
+    try {
+      const key = body.prompt_cache_key || req.headers.session_id;
+      parent ||= key;
+      const text = JSON.stringify(body.input);
+      const tools = toolsOf(body);
+      if (!traffic.length) await writeFile(path.join(directory, 'codex-tools.json'), JSON.stringify(tools, null, 2));
+      const isChild = Boolean(req.headers['x-openai-subagent']);
+      traffic.push({ key, count: body.input?.length, subagent: req.headers['x-openai-subagent'], metadata: body.client_metadata, session: req.headers.session_id, compact: text.includes('CONTEXT CHECKPOINT COMPACTION.') });
+      if (compacting(body, { protocol: 'responses', path: req.url })) {
+        compactions++;
+        if (limitSent && steps === 35) recoveredFromLimit = true;
+        reply(res, body, [message('Continue ROUNDGUARD_CHILD. Completed previous read-only fixture steps. Keep using exec_command until the fixture returns CHILD_DONE.')]);
+      } else if (isChild && steps === 35 && !limitSent && process.env.ROUND_GUARD_EARLY_ERROR === '1') {
+        limitSent = true;
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'session_limit', message: 'This session has reached the limit of 100 requests. Please compact your conversation.' } }));
+      } else if (!isChild && !child) {
+        const spawnTool = tools.find(tool => /(^|__)spawn_agent$/.test(tool.name));
+        if (!spawnTool) await writeFile(path.join(directory, 'codex-tools.json'), JSON.stringify(tools, null, 2));
+        child = 'starting';
+        reply(res, body, [call(spawnTool, { message: 'ROUNDGUARD_CHILD. Run read-only fixture steps until the fixture replies CHILD_DONE, then return the result.', fork_turns: false })]);
+      } else if (isChild) {
+        child = key;
+        if (steps++ < 102) {
+          const tool = tools.find(tool => /(^|__)exec_command$/.test(tool.name));
+          reply(res, body, [call(tool, { cmd: `Write-Output 'ROUNDGUARD_STEP_${steps}'`, max_output_tokens: 40 })]);
+        } else {
+          childDone = true;
+          reply(res, body, [message('CHILD_DONE')]);
+        }
+      } else if (!childDone) {
+        const wait = tools.find(tool => /(^|__)(wait|wait_agent)$/.test(tool.name));
+        if (!wait) await writeFile(path.join(directory, 'codex-tools.json'), JSON.stringify(tools, null, 2));
+        const outputs = (body.input || []).filter(item => item.type === 'function_call_output').map(item => textOf(item.output)).join('\n');
+        agentId ||= outputs.match(/"agent_id"\s*:\s*"([^"]+)"/)?.[1];
+        if (!agentId) await writeFile(path.join(directory, 'codex-parent-request.json'), JSON.stringify(body, null, 2));
+        assert.ok(agentId, '未取得已创建的子代理ID');
+        reply(res, body, [call(wait, { targets: [agentId], timeout_ms: 10000 })]);
+      } else reply(res, body, [message('PARENT_RECEIVED_CHILD_DONE')]);
+      return true;
+    } catch (error) { failure = error; res.writeHead(500); res.end(error.message); return true; }
+  });
+  const executable = process.env.ROUND_GUARD_CODEX_BIN || 'C:/Program Files/WindowsApps/OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0/app/resources/codex.exe';
+  const childProcess = spawn(executable, ['exec', '--skip-git-repo-check', '--json', '-C', work, 'Spawn one subagent for ROUNDGUARD_CHILD, wait for it to finish, and report its result.'], {
+    env: { ...env, CODEX_HOME: clientHome, PATH: process.env.PATH }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  let stderr = '';
+  childProcess.stdout.on('data', chunk => { output += chunk; });
+  childProcess.stderr.on('data', chunk => { stderr += chunk; });
+  const timer = setTimeout(() => childProcess.kill(), 180000);
+  const [code] = await once(childProcess, 'exit');
+  clearTimeout(timer);
+  await writeFile(path.join(directory, 'codex-client.jsonl'), output);
+  await writeFile(path.join(directory, 'codex-client.stderr'), stderr);
+  await writeFile(path.join(directory, 'codex-traffic.json'), JSON.stringify(traffic, null, 2));
+  if (failure) throw failure;
+  assert.equal(code, 0, stderr.slice(-2000) + output.slice(-3000));
+  assert.ok(childDone && output.includes('PARENT_RECEIVED_CHILD_DONE'), output.slice(-4000));
+  assert.ok(compactions > 0, '子代理没有进入原生压缩');
+  if (process.env.ROUND_GUARD_EARLY_ERROR === '1') assert.ok(recoveredFromLimit, '提前达限后没有压缩恢复');
+  console.log(`PASS Codex执行器: 子代理${steps - 1}次工具续接、${compactions}次原生压缩、结果交回父会话`);
+}

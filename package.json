@@ -1,0 +1,33 @@
+{
+  "name": "one-hundred-rounds",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Per-provider request tracking and automatic conversation compaction for Magpie.",
+  "license": "MIT",
+  "repository": {"type": "git", "url": "git+https://github.com/xinxinxiaoxin/one-hundred-rounds.git"},
+  "homepage": "https://github.com/xinxinxiaoxin/one-hundred-rounds#readme",
+  "bugs": {"url": "https://github.com/xinxinxiaoxin/one-hundred-rounds/issues"},
+  "keywords": ["magpie-plugin", "codex", "claude", "context-compaction"],
+  "files": ["counter.hooks.js", "guard.middleware.js", "lib", "ui", "README.md", "VALIDATION.md", "LICENSE", "THIRD_PARTY_NOTICES.md"],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "test:host": "node test/magpie-host.mjs"
+  },
+  "magpie": {
+    "name": "one hundred rounds",
+    "summary": "Select existing providers and compact long conversations before their request limit.",
+    "hooks": "./counter.hooks.js",
+    "middleware": "./guard.middleware.js",
+    "page": {"title": "one hundred rounds", "file": "ui/index.html"},
+    "permissions": ["providers:list"],
+    "options": {
+      "enabled": true,
+      "providers": [],
+      "roundLimit": 95,
+      "fallbackAt": 97,
+      "backupModel": "",
+      "gatewayTimeoutMs": 30000
+    }
+  }
+}
