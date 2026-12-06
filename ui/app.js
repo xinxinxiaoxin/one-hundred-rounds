@@ -99,19 +99,45 @@ function renderModels() {
   if (catalog) modelHelp.textContent = query ? `匹配 ${matchedCount} 个模型。` : `已读取 ${available.length} 个已启用的对话模型。`;
 }
 
-async function loadCatalog() {
+let catalogRead;
+async function loadCatalog(confirmCurrent = false) {
+  if (catalogRead) {
+    if (!confirmCurrent) return catalogRead;
+    await catalogRead;
+  }
+  catalogRead = refreshCatalog(confirmCurrent).finally(() => { catalogRead = undefined; });
+  return catalogRead;
+}
+
+async function refreshCatalog(confirmCurrent) {
   refresh.disabled = true;
   modelHelp.textContent = '正在读取启用目录…';
   modelHelp.dataset.error = 'false';
   try {
-    catalog = await requestCatalog();
+    catalog = await requestCatalog(confirmCurrent);
     const active = new Set(catalog.providers.map(row => row.id));
-    for (const id of providerChanges.keys()) if (!active.has(id)) providerChanges.delete(id);
-    if (selectedModel && selectedModel !== saved.backupModel && !catalog.models.some(model => model.id === selectedModel)) selectedModel = saved.backupModel || '';
+    const inactive = [];
+    for (const [id, added] of providerChanges) {
+      if (added && !active.has(id)) {
+        inactive.push(id);
+        providerChanges.delete(id);
+      }
+    }
+    if (selectedModel && selectedModel !== saved.backupModel && !catalog.models.some(model => model.id === selectedModel)) {
+      inactive.push(selectedModel);
+      selectedModel = saved.backupModel || '';
+    }
+    if (inactive.length) {
+      const problem = `喜鹊已停用 ${inactive.join('、')}，已取消这些待选项。请检查剩余选择后保存。`;
+      showStatus(problem, true);
+      return problem;
+    }
   } catch (error) {
     catalog = undefined;
-    modelHelp.textContent = `目录读取失败。${error.message} 仍可暂停保护并保存。`;
+    const problem = `目录读取失败。${error.message}`;
+    modelHelp.textContent = `${problem} 仍可暂停保护并保存。`;
     modelHelp.dataset.error = 'true';
+    return problem;
   } finally {
     renderProviders();
     renderModels();
@@ -128,30 +154,44 @@ providers.addEventListener('change', event => {
 });
 modelSearch.addEventListener('input', renderModels);
 backup.addEventListener('change', () => { selectedModel = backup.value; renderModels(); });
-refresh.addEventListener('click', loadCatalog);
+refresh.addEventListener('click', () => loadCatalog(true));
 
 $('#save').addEventListener('click', async () => {
   fields.disabled = true;
   enabled.disabled = true;
   showStatus('正在保存…');
   try {
+    const changedEnabled = enabled.checked !== (saved.enabled !== false);
+    const changedModel = selectedModel !== (saved.backupModel || '');
+    const hasChoices = providerChanges.size > 0 || changedModel;
+    let problem;
+    if (hasChoices) {
+      showStatus('正在核对喜鹊当前启用的供应商和模型…');
+      problem = await loadCatalog(true);
+    }
+    if (problem && !changedEnabled) {
+      showStatus(`${problem} 供应商和模型选择未保存。`, true);
+      return;
+    }
     saved = await updateOptions(current => {
       const updated = { ...current };
-      if (enabled.checked !== (saved.enabled !== false)) updated.enabled = enabled.checked;
-      if (catalog && providerChanges.size) {
+      if (changedEnabled) updated.enabled = enabled.checked;
+      if (problem) return updated;
+      if (providerChanges.size) {
         const ids = new Set(current.providers || []);
         for (const [id, checked] of providerChanges) { if (checked) ids.add(id); else ids.delete(id); }
         updated.providers = [...ids];
       }
-      if (catalog && selectedModel !== (saved.backupModel || '')) updated.backupModel = selectedModel;
+      if (selectedModel !== (saved.backupModel || '')) updated.backupModel = selectedModel;
       return updated;
     });
-    providerChanges.clear();
-    selectedModel = saved.backupModel || '';
+    if (!problem) providerChanges.clear();
+    if (!problem || !changedModel) selectedModel = saved.backupModel || '';
     enabled.checked = saved.enabled !== false;
     renderProviders();
     renderModels();
-    showStatus(enabled.checked ? '已保存保护设置。' : '已保存，保护已暂停。');
+    if (problem) showStatus(`保护开关已保存。${problem} 供应商和模型选择未保存。`, true);
+    else showStatus(enabled.checked ? '已保存保护设置。' : '已保存，保护已暂停。');
   } catch (error) { showStatus(`保存失败。${error.message}`, true); }
   finally { fields.disabled = false; enabled.disabled = false; }
 });
@@ -160,6 +200,7 @@ async function load() {
   try {
     await magpie.ready;
     saved = await magpie.options.get();
+    if (await initializeCatalog(saved)) return;
     enabled.checked = saved.enabled !== false;
     selectedModel = saved.backupModel || '';
     enabled.disabled = false;

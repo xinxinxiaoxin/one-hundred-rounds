@@ -97,6 +97,28 @@ test('a selected group member with rewritten history replaces pending work and i
   assert.equal(patch.items, undefined);
   assert.notEqual(patch.session, state.upstreamSession);
   assert.equal(patch.requests, 13);
+  await delivered(ctx, changedAgain);
+  const replaced = await stateOf(first[MARKER].key);
+  assert.equal(replaced.compact, undefined);
+  assert.equal(replaced.upstreamSession, patch.session);
+  assert.equal(replaced.requests, patch.requests);
+});
+
+test('group response accounting reuses the matched summary without reserializing old tool output', async () => {
+  const ctx = context('summary-validation');
+  const start = summaries.length;
+  const input = history();
+  const first = await group(ctx, input);
+  await delivered(ctx, first);
+  (await until(() => summaries[start])).finish();
+  await until(async () => (await group(ctx, input))[MARKER].patches.chosen.compacted);
+  const request = await group(ctx, input);
+  assert.equal(request[MARKER].patches.chosen.compacted, true);
+  Object.defineProperty(input[2], 'toJSON', { value() { assert.fail('previously matched history was serialized again'); } });
+  await delivered(ctx, request);
+  const state = await stateOf(first[MARKER].key);
+  assert.equal(state.compact.text, 'Saved task');
+  assert.equal(state.requests, request[MARKER].patches.chosen.requests);
 });
 
 test('held direct requests preserve counts and a retry with revised history gets its own summary', async () => {

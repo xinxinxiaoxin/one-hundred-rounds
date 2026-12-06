@@ -170,17 +170,18 @@ export async function onResponse(reply, ctx) {
     if (mark.directProvider) return;
     const original = itemsOf(request, ctx.protocol);
     const patch = mark.patches[report.provider];
-    if (patch?.previousSession !== state.upstreamSession && patch?.session !== state.upstreamSession) return;
+    if (!patch || (patch.previousSession !== state.upstreamSession && patch.session !== state.upstreamSession)) return;
     if (mark.sequence < state.lastSequence) {
-      if (patch?.session === state.upstreamSession) state.requests++;
+      if (patch.session === state.upstreamSession) state.requests++;
       return;
     }
     state.lastSequence = mark.sequence;
-    if (state.compact && !matchesSummary(original, state.compact)) {
+    // matchingState assigned a fresh session when this request's history changed.
+    if (patch.session !== state.upstreamSession) {
       delete state.compact;
       state.requests = 0;
+      state.upstreamSession = patch.session;
     }
-    state.upstreamSession = patch?.session;
     state.model = report.model;
     state.requests = Math.max(state.requests + 1, report.requests);
     const model = options.backupModel || report.model;
@@ -193,7 +194,7 @@ export async function onResponse(reply, ctx) {
       current.controller.abort();
     }
     if (ctx.success === false || state.requests < options.fallbackAt - 1 || (state.failures || 0) >= 2) return;
-    const source = summaryPrefix(original, patch?.items || original, ctx.protocol);
+    const source = summaryPrefix(original, patch.items || original, ctx.protocol);
     const job = { model, source, controller: new AbortController() };
     groupSummaries.set(jobKey, job);
     const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(180000)]);

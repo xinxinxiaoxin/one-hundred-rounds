@@ -4,15 +4,20 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { runInNewContext } from 'node:vm';
 import { watchCatalog } from '../lib/page-catalog.mjs';
+
+async function readSnapshot(folder, id) {
+  const source = await readFile(join(folder, `${id}.js`), 'utf8');
+  const script = {};
+  runInNewContext(source, { document: { currentScript: script } });
+  return structuredClone(script.roundCatalog);
+}
 
 async function snapshot(folder, id, matches) {
   for (let attempt = 0; attempt < 120; attempt++) {
-    const bytes = await readFile(join(folder, `${id}.json`), 'utf8').catch(() => null);
-    if (bytes) {
-      const value = JSON.parse(bytes);
-      if (matches(value)) return value;
-    }
+    const value = await readSnapshot(folder, id).catch(() => null);
+    if (value && matches(value)) return value;
     await delay(30);
   }
   assert.fail('The catalog snapshot was not updated');
@@ -36,9 +41,10 @@ test('independent Magpie configurations sharing a local checkout publish separat
   await start(second, 'second/model');
   await snapshot(folder, first, row => row.models[0].id === 'first/model');
   await snapshot(folder, second, row => row.models[0].id === 'second/model');
-  await writeFile(file, 'first/updated');
-  await snapshot(folder, first, row => row.models[0].id === 'first/updated');
-  assert.equal(JSON.parse(await readFile(join(folder, `${second}.json`))).models[0].id, 'second/model');
+  const updated = 'first/"updated"\nnew name';
+  await writeFile(file, updated);
+  await snapshot(folder, first, row => row.models[0].id === updated);
+  assert.equal((await readSnapshot(folder, second)).models[0].id, 'second/model');
 });
 
 test('a late-starting gateway recovers the catalog without a settings write', async t => {
