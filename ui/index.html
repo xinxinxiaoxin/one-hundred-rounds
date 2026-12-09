@@ -33,6 +33,7 @@
             <div class="row"><div><strong>提前压缩</strong><p class="muted">按会话分别计数，工具调用后的续跑也会计入。</p></div><span class="value">第 95 轮</span></div>
             <div class="row"><div><strong>摘要兜底</strong><p class="muted">仍未完成原生压缩时，生成摘要并保留最近的工具结果。</p></div><span class="value">第 97 轮</span></div>
           </div>
+          <p class="muted">支持 Codex、Claude 和反重力。反重力需直接选择供应商模型，Chat 协议的路由组暂不受保护。第 95 轮发送压缩信号，第 97 轮由插件生成摘要，客户端是否显示原生压缩取决于客户端。</p>
           <label class="model-label" for="backup-model">备用摘要模型</label>
           <div class="model-controls">
             <input id="model-search" type="search" placeholder="搜索供应商或模型" aria-label="搜索备用摘要模型" disabled>

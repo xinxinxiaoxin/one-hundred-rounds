@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+const pluginRoot = process.env.ROUND_GUARD_PLUGIN || root;
 const magpie = process.env.ROUND_GUARD_MAGPIE || path.join(process.env.LOCALAPPDATA, 'Programs/magpie/magpie.exe');
 const bun = process.env.ROUND_GUARD_BUN || path.join(process.env.USERPROFILE, '.cache/magpie/bun/1.4.5/magpie-bun.exe');
 const captures = [];
@@ -82,6 +83,19 @@ const upstream = http.createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify(message));
     }
+    if (req.url.includes('/chat/completions')) {
+      const message = { role: 'assistant', content: 'OK' };
+      const result = { id: `chatcmpl_${randomUUID()}`, object: 'chat.completion', created: 1, model: body.model, choices: [{ index: 0, message, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105 } };
+      if (!body.stream) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify(result));
+      }
+      const chunk = { id: result.id, object: 'chat.completion.chunk', created: 1, model: body.model };
+      const chunks = [{ ...chunk, choices: [{ index: 0, delta: message, finish_reason: null }] }, { ...chunk, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }];
+      if (body.stream_options?.include_usage) chunks.push({ ...chunk, choices: [], usage: result.usage });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      return res.end(chunks.map(event => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n');
+    }
     sendResponse(res, body, summary ? '任务仍在进行。已读取文件，保留待完成步骤。SUMMARY_OK' : 'OK', body.stream);
   } catch (error) { res.writeHead(500); res.end(error.message); }
 });
@@ -119,31 +133,37 @@ let log = '';
 const base = `http://127.0.0.1:${port}`;
 
 async function ask(protocol, model, items, session, stream = false) {
-  const body = protocol === 'responses'
+  const body = protocol === 'chat'
+    ? { model, messages: items, stream, max_tokens: 1024, prompt_cache_key: session }
+    : protocol === 'responses'
     ? { model, input: items, stream, prompt_cache_key: session }
     : { model, messages: items, stream, max_tokens: 1024, metadata: { user_id: JSON.stringify({ device_id: 'fixture', session_id: session }) } };
-  const response = await fetch(`${base}/v1/${protocol === 'responses' ? 'responses' : 'messages'}`, {
+  const endpoint = { chat: 'chat/completions', responses: 'responses', anthropic: 'messages' }[protocol];
+  const agent = { chat: 'antigravity', responses: 'codex', anthropic: 'claude' }[protocol];
+  const response = await fetch(`${base}/v1/${endpoint}`, {
     method: 'POST', headers: {
-      'content-type': 'application/json', authorization: `Bearer magpie-${protocol === 'responses' ? 'codex' : 'claude'}`,
-      'x-magpie-session': session,
+      'content-type': 'application/json', authorization: `Bearer magpie-${agent}`,
+      ...(session ? { 'x-magpie-session': session } : {}),
     }, body: JSON.stringify(body), signal: AbortSignal.timeout(40000),
   });
   const raw = await response.text();
   if (!stream || response.status >= 400) return { status: response.status, body: JSON.parse(raw) };
   const events = raw.split('\n').filter(line => line.startsWith('data: ') && line !== 'data: [DONE]').map(line => JSON.parse(line.slice(6)));
+  if (protocol === 'chat') return { status: response.status, body: events.findLast(event => event.usage) || {}, events };
   return { status: response.status, body: events.find(event => event.type === 'response.completed')?.response || events.find(event => event.type === 'message_start')?.message, events };
 }
 
 try {
   for (const dir of [config, testHome, env.LOCALAPPDATA, env.APPDATA]) await mkdir(dir, { recursive: true });
   await json(path.join(config, 'settings.json'), { sessionReads: { asked: true, all: false, agents: {} } });
-  await json(path.join(config, 'providers.json'), { groups: [{ id: 'protected', name: 'Protected group', members: ['selected/model'], routing: 'order', context: 200000 }], providers: ['selected', 'untouched', 'backup'].map(id => ({
+  await json(path.join(config, 'providers.json'), { groups: [{ id: 'protected', name: 'Protected group', members: ['selected/model'], routing: 'order', context: 200000 }], providers: ['selected', 'untouched', 'backup', 'chatselected'].map(id => ({
     id, name: id, key: 'fixture-only', responses: `http://127.0.0.1:${upstreamPort}/v1`, anthropic: `http://127.0.0.1:${upstreamPort}/v1`,
     models: ['model'], contexts: { model: 200000 }, passErrors: true,
+    ...(id === 'chatselected' ? { chat: `http://127.0.0.1:${upstreamPort}/v1`, baseAPI: 'chat' } : {}),
   })) });
   assert.ok((await cli('data')).includes(config), '独立配置目录未生效');
-  await json(path.join(config, 'plugins.json'), { plugins: [{ spec: root, options: {
-    enabled: true, providers: ['selected'], roundLimit: 95, fallbackAt: 97, backupModel: 'backup/model',
+  await json(path.join(config, 'plugins.json'), { plugins: [{ spec: pluginRoot, options: {
+    enabled: true, providers: ['selected', 'chatselected'], roundLimit: 95, fallbackAt: 97, backupModel: 'backup/model',
     gatewayTimeoutMs: Number(process.env.ROUND_GUARD_HOOK_BUDGET || 30000),
   } }] });
   gateway = spawn(magpie, ['serve', `--web=127.0.0.1:${webPort}`], { cwd: directory, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -211,6 +231,8 @@ try {
   }
   assert.equal(rejectedAtLimit, 1, '摘要后仍沿用已耗尽的上游会话标识');
   console.log('PASS 上游按会话累计100次限制，两协议均完成200次续跑');
+  const { runChat } = await import('./chat-host.mjs');
+  await runChat({ ask, captures });
   const compactHistory = [{ role: 'user', content: 'native reuse task' }];
   for (let i = 0; i < 96; i++) compactHistory.push({ role: 'assistant', content: `step ${i}` }, { role: 'user', content: 'Continue' });
   const compacted = await ask('responses', 'selected/model', compactHistory, 'native-reuse');

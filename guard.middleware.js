@@ -1,7 +1,5 @@
 import { MARKER, markerFrom, compacting, isRoundLimit, CODEX_COMPACT, CLAUDE_COMPACT, optionsOf, handles, directProviderOf, historyReplies } from './lib/policy.js';
 
-export const events = ['response.completed', 'response.failed', 'error', 'message_start', 'message_delta'];
-
 function visitLastUserText(body, protocol, visit) {
   if (protocol === 'responses' && typeof body.input === 'string') return visit(body, 'input', 0);
   const items = protocol === 'responses' ? body.input : body.messages;
@@ -24,7 +22,7 @@ function applyPatch(body, protocol, patch) {
     delete body.previous_response_id;
   }
   if (patch.session) {
-    if (protocol === 'responses') body.prompt_cache_key = patch.session;
+    if (protocol === 'responses' || protocol === 'chat') body.prompt_cache_key = patch.session;
     else if (!body.metadata?.user_id) {
       body.metadata = { ...body.metadata, user_id: JSON.stringify({ session_id: patch.session }) };
     } else if (typeof body.metadata.user_id === 'string') {
@@ -87,7 +85,13 @@ export function onProvider(body, ctx) {
       changed = true;
     }
   });
-  if (selected) changed = applyPatch(body, ctx.protocol, ctx.state.patch) || changed;
+  if (selected) {
+    changed = applyPatch(body, ctx.protocol, ctx.state.patch) || changed;
+    if (ctx.protocol === 'chat' && body.stream) {
+      body.stream_options = { ...body.stream_options, include_usage: true };
+      changed = true;
+    }
+  }
   return changed ? body : undefined;
 }
 
@@ -100,12 +104,15 @@ function signal(usage, ctx) {
   if (requests < mark.roundLimit) return;
   // The signal remains usable for callable models omitted from the model catalog.
   const context = mark.context || 10000000;
-  if (ctx.protocol === 'responses') usage.total_tokens = Math.max(usage.total_tokens || 0, context + 1);
+  if (ctx.protocol === 'chat') {
+    usage.prompt_tokens = Math.max(usage.prompt_tokens || 0, context + 1);
+    usage.total_tokens = Math.max(usage.total_tokens || 0, usage.prompt_tokens + (usage.completion_tokens || 0));
+  } else if (ctx.protocol === 'responses') usage.total_tokens = Math.max(usage.total_tokens || 0, context + 1);
   else usage.input_tokens = Math.max(usage.input_tokens || 0, context + 1);
 }
 
 function translateError(error, ctx) {
-  if (!ctx.state.active || ctx.protocol !== 'anthropic' || ctx.status === 429 || !isRoundLimit(error)) return false;
+  if (!ctx.state.active || !['anthropic', 'chat'].includes(ctx.protocol) || ctx.status === 429 || !isRoundLimit(error)) return false;
   error.message = 'prompt is too long: this conversation reached its request limit; compact the conversation before continuing';
   error.type = 'invalid_request_error';
   error.code = 'context_length_exceeded';
@@ -114,6 +121,7 @@ function translateError(error, ctx) {
 
 export function onEvent(event, ctx) {
   if (!ctx.state.active) return;
+  if (ctx.protocol === 'chat' && event.usage) { signal(event.usage, ctx); return event; }
   if (event.type === 'response.completed' && event.response?.status === 'completed') {
     signal(event.response.usage, ctx);
     return event;
