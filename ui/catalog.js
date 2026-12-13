@@ -44,19 +44,59 @@ async function initializeCatalog(saved) {
   return true;
 }
 
-async function requestCatalog() {
-  const deadline = Date.now() + 30000;
-  let firstRevision;
+async function requestCatalog(confirmCurrent = false) {
+  const requestedAt = Date.now();
+  const deadline = requestedAt + 30000;
+  let delay = 80;
+  let problem;
   do {
     const catalog = await readCatalog(catalogId);
-    if (catalog?.id === catalogId) {
-      if (firstRevision !== undefined && firstRevision !== catalog.updatedAt) {
-        if (catalog.error) throw new Error(catalog.error);
+    const age = Date.now() - catalog?.updatedAt;
+    if (catalog?.id === catalogId && age >= 0 && age <= 15000) {
+      const verified = catalog.startedAt >= requestedAt && catalog.startedAt <= catalog.updatedAt;
+      if (catalog.error) {
+        problem = catalog.error;
+        if (verified) throw new Error(problem);
+      } else if (catalog.revision && Array.isArray(catalog.providers) && (!confirmCurrent || verified)) {
         return catalog;
       }
-      firstRevision = catalog.updatedAt;
     }
-    await catalogDelay(350);
+    await catalogDelay(delay);
+    delay = Math.min(confirmCurrent && !problem ? 300 : 800, delay * 2);
   } while (Date.now() < deadline);
-  throw new Error('请重新打开插件页面，并确认网关运行、插件目录可写。');
+  throw new Error(problem || '请重新打开插件页面，并确认网关运行、插件目录可写。');
+}
+
+const providerModels = new WeakMap();
+
+function labelModels(models, provider) {
+  const counts = new Map();
+  const labeled = models.map(model => ({
+    ...model,
+    name: !model.name || model.name === model.id ? model.id.slice(provider.length + 1) : model.name,
+  }));
+  for (const model of labeled) {
+    counts.set(model.name, (counts.get(model.name) || 0) + 1);
+  }
+  for (const model of labeled) {
+    if (counts.get(model.name) > 1) model.name += ` · ${model.id.slice(provider.length + 1)}`;
+  }
+  return labeled;
+}
+
+async function requestModels(directory, provider) {
+  const slot = directory.providers.findIndex(row => row.id === provider);
+  const row = directory.providers[slot];
+  if (!row?.modelCount) return [];
+  if (!providerModels.has(row)) {
+    const pending = readCatalog(`${directory.id}-${slot}`).then(result => {
+      if (result?.id !== directory.id || result.provider !== provider || result.version !== row.version || !Array.isArray(result.models)) {
+        providerModels.delete(row);
+        throw new Error('模型列表已变化，请刷新列表。');
+      }
+      return labelModels(result.models, provider);
+    });
+    providerModels.set(row, pending);
+  }
+  return providerModels.get(row);
 }

@@ -1,6 +1,6 @@
 {
   "name": "one-hundred-rounds",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "type": "module",
   "main": "./index.mjs",
@@ -10,17 +10,18 @@
   "homepage": "https://github.com/xinxinxiaoxin/one-hundred-rounds#readme",
   "bugs": {"url": "https://github.com/xinxinxiaoxin/one-hundred-rounds/issues"},
   "keywords": ["magpie-plugin", "magpie-page", "codex", "claude", "antigravity", "context-compaction"],
-  "files": ["index.mjs", "counter.hooks.js", "guard.middleware.js", "lib", "ui/index.html", "ui/app.js", "ui/catalog.js", "ui/style.css", "README.md", "VALIDATION.md", "LICENSE", "THIRD_PARTY_NOTICES.md"],
+  "files": ["index.mjs", "counter.hooks.js", "guard.middleware.js", "lib", "ui/index.html", "ui/app.js", "ui/catalog.js", "ui/style.css", "ui/icon.png", "README.md", "VALIDATION.md", "LICENSE", "THIRD_PARTY_NOTICES.md"],
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "test:host": "node test/magpie-host.mjs"
   },
   "magpie": {
     "name": "one hundred rounds",
+    "icon": "data:image/png;base64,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",
     "summary": {"en": "Compact long conversations before the selected providers reach their request limit.", "zh": "为勾选的供应商提前压缩长对话。"},
     "hooks": "./counter.hooks.js",
     "middleware": "./guard.middleware.js",
-    "page": {"title": "one hundred rounds", "file": "ui/index.html"},
+    "page": {"title": "one hundred rounds", "file": "ui/index.html", "icon": "ui/icon.png"},
     "options": {
       "enabled": true,
       "providers": [],

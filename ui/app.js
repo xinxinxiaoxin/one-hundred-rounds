@@ -3,14 +3,24 @@ const fields = $('#fields');
 const providers = $('#providers');
 const enabled = $('#enabled');
 const backup = $('#backup-model');
+const modelProvider = $('#model-provider');
+const providerPicker = $('#provider-picker');
+const modelPicker = $('#model-picker');
 const providerSearch = $('#provider-search');
 const modelSearch = $('#model-search');
 const modelHelp = $('#model-help');
 const refresh = $('#refresh-models');
+const catalogError = $('#catalog-error');
+const save = $('#save');
+const providerChanges = new Map();
 let saved = {};
 let catalog;
 let selectedModel = '';
-const providerChanges = new Map();
+let providerRows;
+let modelOptions = [];
+let selectedEntry;
+let modelValidationError = '';
+let reading = false;
 
 function showStatus(text, error = false) {
   const status = $('#status');
@@ -18,159 +28,320 @@ function showStatus(text, error = false) {
   status.dataset.error = String(error);
 }
 
+function choicesChanged() {
+  return providerChanges.size > 0 || selectedModel !== (saved.backupModel || '');
+}
+
+function updateSaveButton() {
+  const switchChanged = enabled.checked !== (saved.enabled !== false);
+  save.disabled = (!switchChanged && !choicesChanged()) || (reading && (enabled.checked || choicesChanged()));
+}
+
+function edited() {
+  showStatus(choicesChanged() || enabled.checked !== (saved.enabled !== false) ? '有未保存的更改' : '');
+  updateSaveButton();
+}
+
 function selectionPreview() {
-  const names = [...providers.querySelectorAll('input:checked')].map(el => el.closest('label').querySelector('strong').textContent);
-  $('#provider-count').textContent = catalog ? `已选 ${names.length} / ${catalog.providers.length} 家供应商` : '供应商目录尚未就绪';
+  const existing = new Set(saved.providers || []);
+  const names = [];
+  for (const row of catalog?.providers || []) {
+    const selected = providerChanges.get(row.id) ?? existing.has(row.id);
+    if (selected) names.push(row.name);
+    if (providerRows) providerRows.get(row.id).checkbox.checked = selected;
+  }
+  $('#provider-count').textContent = catalog ? `已选 ${names.length} / ${catalog.providers.length} 家` : '暂不可用';
   const preview = $('#provider-selection');
-  preview.textContent = catalog ? (names.join('、') || '展开后勾选需要保护的供应商') : '保留已保存的保护范围';
   preview.title = names.join('、');
+  preview.textContent = catalog ? (preview.title || '选择要保护的供应商') : '保留已保存的保护范围';
 }
 
 function filterProviders() {
   const query = providerSearch.value.trim().toLowerCase();
   let visible = 0;
-  for (const label of providers.children) {
-    label.hidden = !label.textContent.toLowerCase().includes(query);
+  for (const { label, search } of providerRows.values()) {
+    label.hidden = !search.includes(query);
     if (!label.hidden) visible++;
   }
-  $('#provider-empty').hidden = visible > 0;
-  $('#provider-empty').textContent = !catalog ? '请刷新目录后选择供应商。' : catalog.providers.length ? '没有匹配的供应商。' : '喜鹊中暂无已启用的供应商。';
+  const empty = $('#provider-empty');
+  empty.hidden = visible > 0;
+  empty.textContent = providerRows.size ? '没有匹配的供应商。' : '喜鹊中暂无已启用的供应商。';
 }
 
 function renderProviders() {
-  providers.replaceChildren();
-  const existing = new Set(saved.providers || []);
-  for (const row of catalog?.providers || []) {
+  if (!catalog || !providerPicker.open || providerRows) return;
+  providerRows = new Map();
+  const rows = document.createDocumentFragment();
+  for (const row of catalog.providers) {
     const label = document.createElement('label');
     label.className = 'row';
     const content = document.createElement('div');
     const name = document.createElement('strong');
     name.textContent = row.name;
-    const id = document.createElement('p');
-    id.className = 'muted provider-id';
-    id.textContent = row.id;
-    content.append(name, id);
+    content.append(name);
+    if (row.name !== row.id) {
+      const id = document.createElement('span');
+      id.className = 'hint';
+      id.textContent = row.id;
+      content.append(id);
+    }
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';
     checkbox.name = 'provider';
     checkbox.value = row.id;
-    checkbox.checked = providerChanges.get(row.id) ?? existing.has(row.id);
     label.append(content, checkbox);
-    providers.append(label);
+    rows.append(label);
+    providerRows.set(row.id, { label, checkbox, search: `${row.name} ${row.id}`.toLowerCase() });
   }
-  providerSearch.disabled = !catalog;
+  providers.replaceChildren(rows);
   selectionPreview();
   filterProviders();
 }
 
-function renderModels() {
-  const query = modelSearch.value.trim().toLowerCase();
-  const names = new Map((catalog?.providers || []).map(row => [row.id, row.name]));
-  const available = catalog?.models || [];
-  const current = available.find(model => model.id === selectedModel);
-  const matches = available.filter(model => `${names.get(model.provider)} ${model.name} ${model.id}`.toLowerCase().includes(query));
-  const matchedCount = matches.length;
-  backup.replaceChildren(new Option('跟随主模型', ''));
-  if (selectedModel && !current) {
-    const unavailable = new Option('保留现有设置', 'keep');
-    unavailable.disabled = true;
-    unavailable.hidden = true;
-    backup.append(unavailable);
-  }
-  const groups = new Map();
-  if (current && !matches.includes(current)) matches.unshift(current);
-  for (const model of matches) {
-    let group = groups.get(model.provider);
-    if (!group) {
-      group = document.createElement('optgroup');
-      group.label = names.get(model.provider) || model.provider;
-      groups.set(model.provider, group);
-      backup.append(group);
-    }
-    group.append(new Option(model.name === model.id ? model.id : `${model.name} · ${model.id}`, model.id));
-  }
-  backup.value = selectedModel && !current ? 'keep' : selectedModel;
-  backup.disabled = !catalog;
-  modelSearch.disabled = !catalog;
+function modelPreview() {
+  const preview = $('#model-selection');
+  const [provider, ...id] = selectedModel.split('/');
+  const name = catalog?.providers.find(row => row.id === provider)?.name;
+  const modelName = selectedEntry?.name || id.join('/');
+  preview.textContent = name ? `${name} / ${modelName}` : selectedModel || '跟随主模型';
+  preview.title = selectedModel || preview.textContent;
   const warning = $('#model-warning');
-  warning.hidden = !selectedModel || Boolean(current);
-  warning.textContent = catalog ? `当前选择 ${selectedModel} 已不在启用目录。可选新模型或“跟随主模型”后保存。` : `当前选择为 ${selectedModel}。`;
-  $('#model-disclosure').textContent = selectedModel ? '接近轮次上限时，原生压缩和摘要兜底可能会将会话内容交给所选模型，并产生调用费用。' : '摘要兜底使用当前主模型。';
-  if (catalog) modelHelp.textContent = query ? `匹配 ${matchedCount} 个模型。` : `已读取 ${available.length} 个已启用的对话模型。`;
+  warning.hidden = !catalog || !modelValidationError;
+  warning.textContent = warning.hidden ? '' : modelValidationError;
+  $('#model-disclosure').hidden = !selectedModel;
+  modelHelp.textContent = selectedModel ? '仅在本插件压缩时使用所选模型。' : '默认用当前对话模型，也可单独指定。';
+  if (!catalog) modelHelp.textContent = '目录暂不可用';
 }
 
-let catalogRead;
-async function loadCatalog(confirmCurrent = false) {
-  if (catalogRead) {
-    if (!confirmCurrent) return catalogRead;
-    await catalogRead;
+function filterModels() {
+  const query = modelSearch.value.trim().toLowerCase();
+  let count = 0;
+  for (const { option, search } of modelOptions) {
+    const match = search.includes(query);
+    if (match) count++;
+    option.hidden = !match && option.value !== selectedModel;
   }
-  catalogRead = refreshCatalog().finally(() => { catalogRead = undefined; });
-  return catalogRead;
+  modelHelp.textContent = query ? `匹配 ${count} 个模型` : `这家供应商已启用 ${count} 个对话模型`;
 }
 
-async function refreshCatalog() {
-  refresh.disabled = true;
-  modelHelp.textContent = '正在读取启用目录…';
-  modelHelp.dataset.error = 'false';
+async function renderModels() {
+  modelPreview();
+  if (!catalog || !modelPicker.open) return;
+  if (!modelProvider.children.length) setupModelProviders();
+  const directory = catalog;
+  const provider = modelProvider.value;
+  modelSearch.value = '';
+  modelSearch.hidden = true;
+  modelOptions = [];
+  backup.disabled = true;
+  if (!provider) {
+    backup.replaceChildren(new Option(selectedModel ? '保留现有设置' : '使用当前对话模型', ''));
+    return;
+  }
+  backup.replaceChildren(new Option('正在读取…', ''));
   try {
-    catalog = await requestCatalog();
-    const active = new Set(catalog.providers.map(row => row.id));
-    const inactive = [];
-    for (const [id, added] of providerChanges) {
-      if (added && !active.has(id)) {
-        inactive.push(id);
-        providerChanges.delete(id);
-      }
+    const models = await requestModels(directory, provider);
+    if (directory !== catalog || provider !== modelProvider.value) return;
+    const placeholder = new Option('请选择模型', '');
+    placeholder.disabled = true;
+    const choices = document.createDocumentFragment();
+    choices.append(placeholder);
+    const options = [];
+    for (const model of models) {
+      const option = new Option(model.name, model.id);
+      option.title = model.id.slice(provider.length + 1);
+      options.push({ option, model, search: `${model.name} ${model.id}`.toLowerCase() });
+      choices.append(option);
     }
-    if (selectedModel && selectedModel !== saved.backupModel && !catalog.models.some(model => model.id === selectedModel)) {
-      inactive.push(selectedModel);
-      selectedModel = saved.backupModel || '';
-    }
-    if (inactive.length) {
-      const problem = `喜鹊已停用 ${inactive.join('、')}，已取消这些待选项。请检查剩余选择后保存。`;
-      showStatus(problem, true);
-      return problem;
-    }
+    modelOptions = options;
+    backup.replaceChildren(choices);
+    backup.value = models.some(model => model.id === selectedModel) ? selectedModel : '';
+    backup.disabled = false;
+    modelSearch.hidden = models.length <= 12;
+    filterModels();
   } catch (error) {
-    catalog = undefined;
+    if (directory !== catalog || provider !== modelProvider.value) return;
+    backup.replaceChildren(new Option('暂不可用', ''));
+    modelHelp.textContent = error.message;
+  }
+}
+
+function setupModelProviders() {
+  const choices = document.createDocumentFragment();
+  choices.append(new Option('跟随主模型', ''));
+  const selectedProvider = selectedModel.split('/', 1)[0];
+  let found = false;
+  for (const row of catalog.providers) {
+    if (!row.modelCount) continue;
+    const label = row.name === row.id ? row.name : `${row.name} · ${row.id}`;
+    const option = new Option(label, row.id);
+    option.title = row.id;
+    choices.append(option);
+    if (row.id === selectedProvider) found = true;
+  }
+  modelProvider.replaceChildren(choices);
+  if (found) modelProvider.value = selectedProvider;
+  else if (selectedModel) modelProvider.selectedIndex = -1;
+  else modelProvider.value = '';
+}
+
+function applyCatalog(next) {
+  const changed = !next || next.revision !== catalog?.revision;
+  catalog = next;
+  if (changed) {
+    providerRows = undefined;
+    providers.replaceChildren();
+    $('#provider-empty').hidden = true;
+    backup.replaceChildren();
+    backup.disabled = true;
+    modelSearch.hidden = true;
+    modelProvider.replaceChildren();
+  }
+  providerSearch.disabled = modelProvider.disabled = !catalog;
+  providerSearch.hidden = !catalog || catalog.providers.length <= 6;
+  if (providerSearch.hidden) providerSearch.value = '';
+  selectionPreview();
+  renderProviders();
+  modelPreview();
+  if (modelPicker.open && (changed || (modelProvider.value && backup.disabled))) renderModels();
+}
+
+async function findModel(directory, id) {
+  if (!id) return;
+  const provider = id.split('/', 1)[0];
+  const models = await requestModels(directory, provider);
+  return models.find(row => row.id === id);
+}
+
+function discardInactive(next) {
+  const active = new Set(next.providers.map(row => row.id));
+  const inactive = [];
+  for (const [id, added] of providerChanges) {
+    if (added && !active.has(id)) {
+      inactive.push(id);
+      providerChanges.delete(id);
+    }
+  }
+  return inactive;
+}
+
+function restoreSavedModel() {
+  selectedModel = saved.backupModel || '';
+  selectedEntry = undefined;
+  modelValidationError = '';
+  modelProvider.replaceChildren();
+  renderModels();
+}
+
+async function checkSelectedModel(directory, inactive) {
+  const model = selectedModel;
+  if (!model || !directory) return;
+  try {
+    const entry = await findModel(directory, model);
+    if (directory !== catalog || model !== selectedModel) return;
+    if (!entry && model !== saved.backupModel) {
+      inactive.push(model);
+      restoreSavedModel();
+      return checkSelectedModel(directory, inactive);
+    }
+    selectedEntry = entry;
+    modelValidationError = entry ? '' : `${model} 已停用。请选择其他模型或改为跟随主模型。`;
+  } catch (error) {
+    if (directory !== catalog || model !== selectedModel) return;
+    modelValidationError = `备用模型暂时无法核对。${error.message}`;
+  }
+  modelPreview();
+}
+
+async function loadCatalog(confirmCurrent = false) {
+  reading = true;
+  modelPicker.inert = providerPicker.inert = true;
+  refresh.disabled = true;
+  refresh.textContent = confirmCurrent ? '正在刷新…' : '刷新列表';
+  updateSaveButton();
+  try {
+    let next = await requestCatalog(confirmCurrent);
+    if (catalog?.revision === next.revision) next = catalog;
+    const inactive = discardInactive(next);
+    catalogError.hidden = true;
+    applyCatalog(next);
+    modelPicker.inert = providerPicker.inert = false;
+    await checkSelectedModel(next, inactive);
+    if (inactive.length) return `喜鹊已停用 ${inactive.join('、')}，已取消这些待选项。请检查剩余选择后保存。`;
+  } catch (error) {
+    applyCatalog(undefined);
     const problem = `目录读取失败。${error.message}`;
-    modelHelp.textContent = `${problem} 仍可暂停保护并保存。`;
-    modelHelp.dataset.error = 'true';
+    catalogError.textContent = `${problem} 仍可暂停保护并保存。`;
+    catalogError.hidden = false;
     return problem;
   } finally {
-    renderProviders();
-    renderModels();
-    refresh.disabled = false;
+    modelPicker.inert = providerPicker.inert = false;
+    refresh.disabled = reading = false;
+    refresh.textContent = '刷新列表';
+    updateSaveButton();
   }
 }
 
+providerPicker.addEventListener('toggle', renderProviders);
+modelPicker.addEventListener('toggle', renderModels);
 providerSearch.addEventListener('input', filterProviders);
 providers.addEventListener('change', event => {
   const input = event.target;
   if (input.checked === (saved.providers || []).includes(input.value)) providerChanges.delete(input.value);
   else providerChanges.set(input.value, input.checked);
   selectionPreview();
+  edited();
 });
-modelSearch.addEventListener('input', renderModels);
-backup.addEventListener('change', () => { selectedModel = backup.value; renderModels(); });
-refresh.addEventListener('click', () => loadCatalog(true));
+modelSearch.addEventListener('input', filterModels);
+modelProvider.addEventListener('change', () => {
+  if (!modelProvider.value) {
+    modelValidationError = '';
+    selectedModel = '';
+    selectedEntry = undefined;
+    edited();
+  }
+  return renderModels();
+});
+backup.addEventListener('change', () => {
+  modelValidationError = '';
+  selectedModel = backup.value;
+  selectedEntry = modelOptions.find(row => row.option.value === selectedModel)?.model;
+  modelPreview();
+  if (modelSearch.value) filterModels();
+  edited();
+});
+enabled.addEventListener('change', edited);
+$('#paused').addEventListener('change', edited);
+refresh.addEventListener('click', () => refreshCatalog(true));
 
-$('#save').addEventListener('click', async () => {
+async function refreshCatalog(manual) {
+  if (reading || fields.disabled) return;
+  showStatus('');
+  const problem = await loadCatalog(manual);
+  if ($('#status').textContent) return;
+  if (problem) showStatus(catalog ? problem : '', true);
+  else if (choicesChanged() || enabled.checked !== (saved.enabled !== false)) edited();
+  else if (manual && !modelValidationError) showStatus('列表已刷新。');
+}
+
+save.addEventListener('click', async () => {
   fields.disabled = true;
-  enabled.disabled = true;
   showStatus('正在保存…');
   try {
     const changedEnabled = enabled.checked !== (saved.enabled !== false);
     const changedModel = selectedModel !== (saved.backupModel || '');
-    const hasChoices = providerChanges.size > 0 || changedModel;
+    const addingProvider = [...providerChanges.values()].includes(true);
+    const needsValidModel = selectedModel && (changedModel || (enabled.checked && (changedEnabled || addingProvider)));
     let problem;
-    if (hasChoices) {
-      showStatus('正在核对喜鹊当前启用的供应商和模型…');
+    if (!catalog && changedEnabled && choicesChanged()) {
+      problem = '目录暂不可用。';
+    } else if ((!catalog && choicesChanged()) || addingProvider || needsValidModel) {
+      showStatus('正在核对已启用的供应商和模型…');
       problem = await loadCatalog(true);
+      if (!problem && needsValidModel) problem = modelValidationError;
     }
-    if (problem && !changedEnabled) {
-      showStatus(`${problem} 供应商和模型选择未保存。`, true);
+    if (problem && (!changedEnabled || enabled.checked)) {
+      showStatus(`${problem} 更改未保存。`, true);
       return;
     }
     saved = await updateOptions(current => {
@@ -179,21 +350,31 @@ $('#save').addEventListener('click', async () => {
       if (problem) return updated;
       if (providerChanges.size) {
         const ids = new Set(current.providers || []);
-        for (const [id, checked] of providerChanges) { if (checked) ids.add(id); else ids.delete(id); }
+        for (const [id, checked] of providerChanges) {
+          if (checked) ids.add(id);
+          else ids.delete(id);
+        }
         updated.providers = [...ids];
       }
-      if (selectedModel !== (saved.backupModel || '')) updated.backupModel = selectedModel;
+      if (changedModel) updated.backupModel = selectedModel;
       return updated;
     });
     if (!problem) providerChanges.clear();
-    if (!problem || !changedModel) selectedModel = saved.backupModel || '';
+    if ((!problem || !changedModel) && selectedModel !== (saved.backupModel || '')) {
+      restoreSavedModel();
+      await checkSelectedModel(catalog, []);
+    }
     enabled.checked = saved.enabled !== false;
-    renderProviders();
-    renderModels();
+    $('#paused').checked = !enabled.checked;
+    selectionPreview();
+    modelPreview();
     if (problem) showStatus(`保护开关已保存。${problem} 供应商和模型选择未保存。`, true);
     else showStatus(enabled.checked ? '已保存保护设置。' : '已保存，保护已暂停。');
   } catch (error) { showStatus(`保存失败。${error.message}`, true); }
-  finally { fields.disabled = false; enabled.disabled = false; }
+  finally {
+    fields.disabled = false;
+    updateSaveButton();
+  }
 });
 
 async function load() {
@@ -201,13 +382,14 @@ async function load() {
     await magpie.ready;
     saved = await magpie.options.get();
     if (await initializeCatalog(saved)) return;
+    magpie.onVisibility?.(visible => {
+      if (visible) return refreshCatalog(false);
+    });
     enabled.checked = saved.enabled !== false;
+    $('#paused').checked = !enabled.checked;
     selectedModel = saved.backupModel || '';
-    enabled.disabled = false;
     fields.disabled = false;
     $('#settings').setAttribute('aria-busy', 'false');
-    renderProviders();
-    renderModels();
     await loadCatalog();
   } catch (error) { showStatus(`读取设置失败，请重新打开此页。${error.message}`, true); }
 }

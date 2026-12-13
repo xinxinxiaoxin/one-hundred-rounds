@@ -10,43 +10,78 @@
   <script src="app.js" defer></script>
 </head>
 <body>
-  <main>
-    <header>
-      <div><h1>one hundred rounds</h1><p class="muted">为长任务提前压缩上下文，让主会话和子代理继续工作。</p></div>
-      <label class="switch"><input id="enabled" type="checkbox" role="switch" disabled><span>启用保护</span></label>
-    </header>
-    <div id="settings" aria-busy="true">
-      <fieldset id="fields" disabled>
-        <section aria-labelledby="providers-title">
-          <h2 id="providers-title">保护的供应商</h2>
-          <p class="muted">从喜鹊已启用的供应商中选择。勾选后，该供应商当前和以后启用的对话模型都受保护。</p>
-          <details id="provider-picker" class="list picker">
-            <summary><span><strong id="provider-count">正在读取供应商…</strong><span id="provider-selection" class="muted selection-preview"></span></span><span class="muted picker-action"><span class="when-closed">展开选择</span><span class="when-open">收起</span></span></summary>
-            <div class="picker-tools"><input id="provider-search" type="search" placeholder="搜索供应商名称或 ID" aria-label="搜索供应商"></div>
-            <div id="providers" class="provider-list"></div>
-            <p id="provider-empty" class="empty muted" hidden></p>
+  <main id="settings" aria-busy="true">
+    <fieldset id="fields" disabled>
+      <section aria-labelledby="protection-title">
+        <div class="heading">
+          <h1 id="protection-title"><img src="icon.png" width="22" height="22" alt="">保护设置</h1>
+          <button id="refresh-models" type="button" aria-label="刷新供应商和模型列表" disabled>刷新列表</button>
+        </div>
+        <div class="list">
+          <div class="row protection">
+            <div>
+              <strong id="switch-title">轮次保护</strong>
+              <p class="hint">在会话达到 100 次请求前压缩上下文。</p>
+            </div>
+            <div class="segments" role="radiogroup" aria-labelledby="switch-title">
+              <label><input type="radio" name="protection" id="paused"><span>关闭</span></label>
+              <label><input type="radio" name="protection" id="enabled"><span>开启</span></label>
+            </div>
+          </div>
+          <details id="provider-picker">
+            <summary class="row">
+              <span class="description">
+                <strong>保护的供应商</strong>
+                <span id="provider-selection" class="hint truncate">选择要保护的供应商</span>
+              </span>
+              <span class="choice"><span id="provider-count" aria-live="polite">正在读取…</span></span>
+            </summary>
+            <div class="tools">
+              <input id="provider-search" type="search" placeholder="搜索供应商名称或 ID" aria-label="搜索供应商" disabled>
+              <p class="hint">勾选后，该供应商当前和以后启用的对话模型都受保护。</p>
+            </div>
+            <div id="providers"></div>
+            <p id="provider-empty" class="empty hint" role="status" hidden></p>
           </details>
-        </section>
-        <section aria-labelledby="compact-title">
-          <h2 id="compact-title">自动压缩</h2>
-          <div class="list">
-            <div class="row"><div><strong>提前压缩</strong><p class="muted">按会话分别计数，工具调用后的续跑也会计入。</p></div><span class="value">第 95 轮</span></div>
-            <div class="row"><div><strong>摘要兜底</strong><p class="muted">仍未完成原生压缩时，生成摘要并保留最近的工具结果。</p></div><span class="value">第 97 轮</span></div>
+          <details id="model-picker">
+            <summary class="row">
+              <span class="description">
+                <strong id="model-title">备用摘要模型</strong>
+                <span id="model-help" class="hint" aria-live="polite">默认用当前对话模型，也可单独指定。</span>
+              </span>
+              <span class="choice"><span id="model-selection" class="truncate">跟随主模型</span></span>
+            </summary>
+            <div class="tools model-controls">
+              <label>供应商<select id="model-provider" disabled></select></label>
+              <label>对话模型<select id="backup-model" aria-describedby="model-help model-warning model-disclosure" disabled></select></label>
+              <input id="model-search" type="search" placeholder="搜索这家供应商的模型" aria-label="搜索这家供应商的模型" hidden>
+            </div>
+          </details>
+          <p id="model-warning" class="note" aria-live="polite" hidden></p>
+          <p id="model-disclosure" class="note hint" hidden>所选模型会收到需要压缩的会话内容，可能产生调用费用。</p>
+        </div>
+        <p id="catalog-error" role="alert" hidden></p>
+        <p class="caption">支持 Codex、Claude 和反重力。反重力使用 Chat 协议时，请直接选择「供应商 / 模型」。</p>
+      </section>
+      <section aria-labelledby="compact-title">
+        <h2 id="compact-title">压缩时机</h2>
+        <div class="list">
+          <div class="row">
+            <div><strong>原生压缩</strong><p class="hint">插件发出提示，由客户端决定是否压缩。</p></div>
+            <span class="value">第 95 轮</span>
           </div>
-          <p class="muted">支持 Codex、Claude 和反重力。反重力需直接选择供应商模型，Chat 协议的路由组暂不受保护。第 95 轮发送压缩信号，第 97 轮由插件生成摘要，客户端是否显示原生压缩取决于客户端。</p>
-          <label class="model-label" for="backup-model">备用摘要模型</label>
-          <div class="model-controls">
-            <input id="model-search" type="search" placeholder="搜索供应商或模型" aria-label="搜索备用摘要模型" disabled>
-            <select id="backup-model" aria-describedby="model-help model-disclosure" disabled><option value="">跟随主模型</option></select>
+          <div class="row">
+            <div><strong>摘要兜底</strong><p class="hint">若客户端尚未压缩，插件会生成摘要并保留最近的工具结果。</p></div>
+            <span class="value">第 97 轮</span>
           </div>
-          <div class="model-help-row"><p id="model-help" class="muted" aria-live="polite">正在读取本地模型…</p><button id="refresh-models" type="button" class="text-button">刷新列表</button></div>
-          <p id="model-warning" class="muted" aria-live="polite" hidden></p>
-          <p id="model-disclosure" class="notice">摘要兜底使用当前主模型，压缩完成后继续当前任务。</p>
-        </section>
-        <div class="footer"><p id="status" role="status" aria-live="polite"></p><button id="save" type="button">保存设置</button></div>
-      </fieldset>
-    </div>
-    <p class="footnote muted">轮次根据当前上下文中的历史回复和已记录的请求估算。接手已有对话会计入带过来的历史，压缩后按保留的历史继续计算。</p>
+        </div>
+        <p class="caption">按会话估算轮次，工具调用后的请求也计入。压缩后从保留的历史继续计数。</p>
+      </section>
+      <footer>
+        <p id="status" role="status" aria-live="polite"></p>
+        <button id="save" type="button" disabled>保存设置</button>
+      </footer>
+    </fieldset>
   </main>
 </body>
 </html>

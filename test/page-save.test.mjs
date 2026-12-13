@@ -8,53 +8,177 @@ const app = await readFile(new URL('../ui/app.js', import.meta.url), 'utf8');
 class Element {
   children = [];
   dataset = {};
-  value = '';
-  textContent = '';
   listeners = {};
+  constructor(text = '', value = '') {
+    this.textContent = text;
+    this.value = value;
+  }
   addEventListener(type, callback) { this.listeners[type] = callback; }
-  append(...children) { this.children.push(...children); }
-  replaceChildren(...children) { this.children = children; }
-  querySelectorAll() { return []; }
+  append(...children) {
+    for (const child of children) {
+      if (child instanceof Fragment) this.children.push(...child.children.splice(0));
+      else this.children.push(child);
+    }
+  }
+  replaceChildren(...children) {
+    this.children = [];
+    this.append(...children);
+  }
+  change(value) {
+    this.value = value;
+    return this.listeners.change({ target: this });
+  }
   setAttribute() {}
 }
 
-async function settings() {
+class Fragment extends Element {}
+
+async function settings(backupModel = 'saved/model', unavailableProvider) {
   const controls = new Map();
   const element = id => {
     if (!controls.has(id)) controls.set(id, new Element());
     return controls.get(id);
   };
-  let options = { enabled: true, providers: ['existing'], backupModel: 'saved/model' };
+  let options = { enabled: true, providers: ['existing'], backupModel };
   let writes = 0;
+  const modelReads = [];
+  const catalogReads = [];
+  let onVisibility;
   const active = {
-    providers: ['new', 'other'].map(id => ({ id, name: id })),
-    models: [{ id: 'new/model', name: 'Model', provider: 'new' }],
+    id: 'a'.repeat(32),
+    revision: 1,
+    providers: ['new', 'other', 'existing', 'saved'].map(id => ({ id, name: id, modelCount: 1 })),
   };
   let catalog = active;
   await vm.runInNewContext(app, {
-    document: { querySelector: element, createElement: () => new Element() },
+    document: {
+      querySelector: element,
+      createElement: () => new Element(),
+      createDocumentFragment: () => new Fragment(),
+    },
     Option: Element,
-    magpie: { ready: Promise.resolve(), options: { get: async () => structuredClone(options) } },
+    magpie: {
+      ready: Promise.resolve(),
+      onVisibility: handler => { onVisibility = handler; },
+      options: { get: async () => structuredClone(options) },
+    },
     initializeCatalog: async () => false,
-    requestCatalog: async () => { if (!catalog) throw new Error('offline'); return catalog; },
-    updateOptions: async merge => { writes++; options = structuredClone(merge(options)); return options; },
+    requestCatalog: async confirmCurrent => {
+      catalogReads.push(confirmCurrent);
+      if (!catalog) throw new Error('offline');
+      return catalog;
+    },
+    requestModels: async (directory, provider) => {
+      modelReads.push(provider);
+      if (provider === unavailableProvider) throw new Error('模型列表已变化，请刷新列表。');
+      if (!directory.providers.some(row => row.id === provider)) return [];
+      return [{ id: `${provider}/model`, name: 'Model', provider }];
+    },
+    updateOptions: async merge => {
+      writes++;
+      options = structuredClone(merge(options));
+      return options;
+    },
   });
-  function chooseProvider(id) { return element('#providers').listeners.change({ target: { value: id, checked: true } }); }
-  function chooseModel(id) { element('#backup-model').value = id; element('#backup-model').listeners.change(); }
   return {
-    active, chooseProvider, chooseModel, element,
-    save: () => element('#save').listeners.click(), refresh: () => element('#refresh-models').listeners.click(),
+    active, element, modelReads, catalogReads,
+    visibility: visible => onVisibility(visible),
+    chooseProvider(id, checked = true) {
+      return element('#providers').listeners.change({ target: { value: id, checked } });
+    },
+    openModels() {
+      const picker = element('#model-picker');
+      picker.open = true;
+      return picker.listeners.toggle();
+    },
+    browse: id => element('#model-provider').change(id),
+    chooseModel: id => element('#backup-model').change(id),
+    pause() {
+      element('#enabled').checked = false;
+      element('#paused').checked = true;
+      return element('#paused').listeners.change();
+    },
+    save: () => element('#save').listeners.click(),
+    refresh: () => element('#refresh-models').listeners.click(),
     directory: value => { catalog = value; },
-    get options() { return options; }, get writes() { return writes; }, get status() { return element('#status').textContent; },
+    get modelChoices() {
+      return element('#backup-model').children.map(option => option.value).filter(id => id.includes('/'));
+    },
+    get options() { return options; },
+    get writes() { return writes; },
+    get status() { return element('#status').textContent; },
   };
 }
+
+test('the model picker loads only the browsed provider and saves a fully qualified choice', async () => {
+  const page = await settings('');
+  await page.openModels();
+  assert.deepEqual(page.modelReads, []);
+  assert.deepEqual(page.modelChoices, []);
+  await page.browse('new');
+  assert.deepEqual(page.modelReads, ['new']);
+  assert.deepEqual(page.modelChoices, ['new/model']);
+  assert.equal(page.element('#save').disabled, true);
+  await page.chooseModel('new/model');
+  await page.browse('other');
+  assert.deepEqual(page.modelChoices, ['other/model']);
+  await page.save();
+  assert.equal(page.options.backupModel, 'new/model');
+  assert.deepEqual(page.options.providers, ['existing']);
+});
+
+test('returning to the page refreshes the published index and preserves valid drafts', async () => {
+  const page = await settings();
+  page.chooseProvider('new');
+  await page.openModels();
+  await page.browse('new');
+  await page.chooseModel('new/model');
+  await page.visibility(false);
+  assert.deepEqual(page.catalogReads, [false]);
+
+  page.directory({ ...page.active, revision: 2, providers: page.active.providers.filter(row => row.id !== 'other') });
+  await page.visibility(true);
+  assert.deepEqual(page.catalogReads, [false, false]);
+  assert.equal(page.element('#provider-count').textContent, '已选 2 / 3 家');
+  assert.equal(page.writes, 0);
+  assert.match(page.element('#model-selection').textContent, /new/);
+  await page.save();
+  assert.equal(page.catalogReads.at(-1), true);
+  assert.deepEqual(page.options.providers, ['existing', 'new']);
+  assert.equal(page.options.backupModel, 'new/model');
+});
+
+test('returning to a disabled backup keeps a warning until a replacement is chosen', async () => {
+  const page = await settings();
+  page.directory({ ...page.active, revision: 2, providers: page.active.providers.filter(row => row.id !== 'saved') });
+  await page.visibility(true);
+  assert.match(page.element('#model-warning').textContent, /saved\/model 已停用/);
+  await page.refresh();
+  assert.equal(page.catalogReads.at(-1), true);
+  assert.equal(page.status, '');
+  assert.equal(page.element('#model-warning').hidden, false);
+  await page.browse('');
+  assert.equal(page.element('#model-warning').hidden, true);
+});
+
+test('browsing another provider keeps the saved backup until a model is chosen', async () => {
+  const page = await settings();
+  await page.openModels();
+  await page.browse('other');
+  assert.deepEqual(page.modelChoices, ['other/model']);
+  assert.equal(page.element('#save').disabled, true);
+  await page.pause();
+  await page.save();
+  assert.equal(page.options.enabled, false);
+  assert.equal(page.options.backupModel, 'saved/model');
+});
 
 test('saving from an old page drops newly disabled selections and keeps the other edits pending', async () => {
   const page = await settings();
   page.chooseProvider('new');
   page.chooseProvider('other');
-  page.chooseModel('new/model');
-  page.directory({ providers: [page.active.providers[1]], models: [] });
+  await page.chooseModel('new/model');
+  page.directory({ ...page.active, revision: 2, providers: page.active.providers.filter(row => row.id !== 'new') });
   await page.save();
   assert.equal(page.writes, 0);
   assert.match(page.status, /new、new\/model/);
@@ -66,13 +190,13 @@ test('saving from an old page drops newly disabled selections and keeps the othe
 test('a failed refresh preserves the draft through a pause-only save and a later retry', async () => {
   const page = await settings();
   page.chooseProvider('new');
-  page.chooseModel('new/model');
+  await page.chooseModel('new/model');
   page.directory(null);
   await page.refresh();
   await page.save();
   assert.equal(page.writes, 0);
-  assert.match(page.status, /选择未保存/);
-  page.element('#enabled').checked = false;
+  assert.match(page.status, /更改未保存/);
+  await page.pause();
   await page.save();
   assert.equal(page.options.enabled, false);
   assert.deepEqual(page.options.providers, ['existing']);
@@ -82,4 +206,69 @@ test('a failed refresh preserves the draft through a pause-only save and a later
   await page.save();
   assert.deepEqual(page.options.providers, ['existing', 'new']);
   assert.equal(page.options.backupModel, 'new/model');
+});
+
+test('pausing offline keeps unchecking a provider and following the main model pending', async () => {
+  const page = await settings();
+  page.chooseProvider('existing', false);
+  await page.openModels();
+  await page.browse('');
+  page.directory(null);
+  await page.refresh();
+  await page.pause();
+  await page.save();
+  assert.equal(page.options.enabled, false);
+  assert.deepEqual(page.options.providers, ['existing']);
+  assert.equal(page.options.backupModel, 'saved/model');
+  page.directory(page.active);
+  await page.refresh();
+  assert.equal(page.element('#save').disabled, false);
+  await page.save();
+  assert.deepEqual(page.options.providers, []);
+  assert.equal(page.options.backupModel, '');
+});
+
+test('turning protection back on waits for a valid backup selection', async () => {
+  const page = await settings();
+  await page.pause();
+  await page.save();
+  page.element('#enabled').checked = true;
+  await page.chooseModel('new/model');
+  page.directory({ ...page.active, revision: 2, providers: [page.active.providers[1]] });
+  await page.save();
+  assert.equal(page.options.enabled, false);
+  assert.equal(page.options.backupModel, 'saved/model');
+  assert.match(page.status, /更改未保存/);
+});
+
+test('resuming with a disabled saved backup requires choosing a replacement or following the current model', async () => {
+  const page = await settings();
+  await page.pause();
+  await page.save();
+  page.directory({ ...page.active, revision: 2, providers: page.active.providers.filter(row => row.id !== 'saved') });
+  page.element('#enabled').checked = true;
+  await page.save();
+  assert.equal(page.writes, 1);
+  assert.equal(page.options.enabled, false);
+  assert.equal(page.options.backupModel, 'saved/model');
+  await page.openModels();
+  await page.browse('');
+  await page.save();
+  assert.equal(page.options.enabled, true);
+  assert.equal(page.options.backupModel, '');
+});
+
+test('an unreadable saved model list still allows picking providers and following the current model', async () => {
+  const page = await settings('saved/model', 'saved');
+  const picker = page.element('#provider-picker');
+  picker.open = true;
+  await picker.listeners.toggle();
+  assert.ok(page.element('#providers').children.length);
+  page.chooseProvider('new');
+  await page.openModels();
+  assert.equal(page.element('#model-provider').disabled, false);
+  await page.browse('');
+  await page.save();
+  assert.deepEqual(page.options.providers, ['existing', 'new']);
+  assert.equal(page.options.backupModel, '');
 });
