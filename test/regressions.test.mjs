@@ -18,6 +18,7 @@ globalThis.fetch = async (url, init) => {
   if (url.includes('/v1/magpie/accounts')) return Response.json({ data: [{ models: [{ id: 'selected/unlisted', context_window: 800000 }] }] });
   const body = JSON.parse(init.body);
   summaryCalls.push(body);
+  if (body.model === 'restricted/model') return Response.json({ error: { message: 'client_not_allowed' } }, { status: 403 });
   if (summaryDelay) await delay(summaryDelay);
   return Response.json({ output: [{ type: 'message', content: [{ type: 'output_text', text: 'Saved task summary.' }] }] });
 };
@@ -39,6 +40,97 @@ function route(body, ctx, provider = 'selected') {
   middleware.onProvider(request, state);
   return { request, state };
 }
+
+test('long handoffs and subagents preserve native encrypted context on the original request', async () => {
+  for (const backupModel of ['', 'restricted/model']) {
+    const ctx = { ...context(`local-${backupModel}`), kind: 'subagent', options: { ...options, backupModel } };
+    const input = history(96);
+    input.splice(3, 0, { role: 'developer', content: 'Project rules' }, { type: 'compaction', encrypted_content: 'native' });
+    input.push({ type: 'function_call', call_id: 'read' }, { type: 'function_call_output', call_id: 'read', output: 'done' });
+    const body = { model: 'selected/model', input, stream: true };
+    const before = summaryCalls.length;
+    const result = route(await hooks.onRequest(body, ctx), ctx);
+    assert.equal(result.rejected, undefined);
+    const { request } = result;
+    assert.equal(request.model, body.model);
+    assert.equal(request.stream, true);
+    assert.ok(historyReplies(request, 'responses') < 95);
+    assert.ok(request.input.some(item => item.content === 'Complete the task'));
+    assert.ok(request.input.some(item => item.role === 'developer' && item.content === 'Project rules'));
+    assert.ok(request.input.some(item => item.encrypted_content === 'native'));
+    assert.deepEqual(request.input.slice(-2), input.slice(-2));
+    const again = route(await hooks.onRequest(body, ctx), ctx).request;
+    assert.deepEqual(again.input, request.input);
+    assert.equal(summaryCalls.length, before);
+  }
+});
+
+test('default fallback keeps native requests and folds repeated windows without a model call', async () => {
+  const before = summaryCalls.length;
+  const ctx = { ...context('default'), options: { ...options, backupModel: '' } };
+  const body = { model: 'selected/model', input: history(96) };
+  const native = route(await hooks.onRequest({ ...body, input: [...body.input, { role: 'user', content: CODEX_COMPACT }] }, ctx), ctx);
+  assert.equal(native.request.input.length, body.input.length + 1);
+  for (const turns of [96, 193]) {
+    const { request } = route(await hooks.onRequest({ ...body, input: history(turns) }, ctx), ctx);
+    assert.ok(historyReplies(request, 'responses') < 95);
+    assert.ok(JSON.stringify(request.input).includes(`Step ${turns - 1}`));
+  }
+  assert.equal(summaryCalls.length, before);
+});
+
+test('a denied backup falls back in the same request and is not retried on continue', async () => {
+  const ctx = { ...context('denied'), options: { ...options, backupModel: 'restricted/model' } };
+  const body = { model: 'selected/model', input: history(96) };
+  const before = summaryCalls.length;
+  for (let i = 0; i < 2; i++) {
+    const result = route(await hooks.onRequest(body, ctx), ctx);
+    assert.equal(result.rejected, undefined);
+    assert.ok(historyReplies(result.request, 'responses') < 95);
+  }
+  assert.equal(summaryCalls.length - before, 1);
+});
+
+test('an interrupted old call does not pin the window or invent a result, and recent calls stay intact', async () => {
+  const ctx = { ...context('interrupted'), options: { ...options, backupModel: '' } };
+  const input = history(100);
+  input.splice(1, 0, { type: 'function_call', call_id: 'aborted', name: 'read_file', arguments: '{}' });
+  input.push({ type: 'function_call', call_id: 'pending', name: 'read_file', arguments: '{}' });
+  const body = { model: 'selected/model', input };
+  const first = route(await hooks.onRequest(body, ctx), ctx).request;
+  assert.ok(historyReplies(first, 'responses') < 95);
+  assert.ok(JSON.stringify(first.input).includes('aborted'));
+  assert.ok(!first.input.some(item => item.type === 'function_call_output'));
+  assert.deepEqual(first.input.at(-1), input.at(-1));
+  const next = route(await hooks.onRequest(body, ctx), ctx).request;
+  assert.equal(next.prompt_cache_key, first.prompt_cache_key);
+});
+
+test('local folding retains generated images and computer screenshots as image inputs', async () => {
+  const ctx = { ...context('media'), options: { ...options, backupModel: '' } };
+  const input = history(96);
+  const screenshot = 'data:image/png;base64,' + 'A'.repeat(2000);
+  input.splice(1, 0, { type: 'image_generation_call', result: 'QUJD', output_format: 'webp' },
+    { type: 'computer_call', call_id: 'screen', action: { type: 'screenshot' } },
+    { type: 'computer_call_output', call_id: 'screen', output: { type: 'computer_screenshot', image_url: screenshot } });
+  const { request } = route(await hooks.onRequest({ model: 'selected/model', input }, ctx), ctx);
+  const images = request.input.flatMap(item => item.content || []).filter(part => part.type === 'input_image');
+  assert.deepEqual(images.map(image => image.image_url), ['data:image/webp;base64,QUJD', screenshot]);
+});
+
+test('Claude server search results stay available after local folding', async () => {
+  const ctx = { protocol: 'anthropic', agent: 'claude', session: 'search', options: { ...options, backupModel: '' } };
+  const messages = history(96);
+  messages.splice(1, 0, { role: 'assistant', content: [
+    { type: 'server_tool_use', id: 'search', name: 'web_search', input: { query: 'API docs' } },
+    { type: 'web_search_tool_result', tool_use_id: 'search', content: [{ type: 'web_search_result', url: 'https://example.org/api', title: 'Docs', encrypted_content: 'opaque' }] },
+  ] });
+  const { request } = route(await hooks.onRequest({ model: 'selected/model', messages }, ctx), ctx);
+  const folded = JSON.stringify(request.messages);
+  assert.match(folded, /API docs/);
+  assert.match(folded, /example.org\/api/);
+  assert.doesNotMatch(folded, /opaque/);
+});
 
 test('unselected direct providers are never marked or summarized', async () => {
   const body = { model: 'untouched/model', input: history(150) };

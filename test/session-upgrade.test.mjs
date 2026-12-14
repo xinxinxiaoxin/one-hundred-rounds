@@ -74,6 +74,27 @@ test('direct and group requests keep the parent and sibling windows isolated on 
   }
 });
 
+test('continuing immediately after two saved 403s uses local folding without a third summary request', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'round-guard-denied-'));
+  process.env.XDG_CONFIG_HOME = folder;
+  const data = join(folder, 'magpie', 'round-guard');
+  await mkdir(data, { recursive: true });
+  const ctx = { protocol: 'responses', session: 'resume', options: { ...options, backupModel: 'chosen/model' } };
+  const body = request(ctx.protocol, 'chosen/model', ctx.session, 'parent');
+  for (let i = 0; i < 96; i++) body.input.push({ role: 'assistant', content: `Step ${i}` }, { role: 'user', content: 'Continue' });
+  const chosen = { requests: 96, summaryModel: body.model, failures: 2, errorAt: Date.now(), error: '摘要失败 (403) client_not_allowed' };
+  const windows = { [digest(windowIdentity(body, ctx))]: { providers: { chosen }, seenAt: Date.now() } };
+  await writeFile(join(data, 'state.json'), JSON.stringify({ windows }));
+  const hooks = await import('../counter.hooks.js?resume');
+  const { attempt, count } = await deliver(hooks, body, ctx);
+  assert.ok(count < 95);
+  assert.equal(attempt.input.at(-1).content, 'Continue');
+  const restarted = await import('../counter.hooks.js?resumed-again');
+  const next = await deliver(restarted, body, ctx);
+  assert.equal(next.count, count + 1);
+  assert.deepEqual(next.attempt.input, attempt.input);
+});
+
 test('saved summaries keep their progress and acquire a persistent session when upgrading from 0.1.0', async () => {
   const folder = await mkdtemp(join(tmpdir(), 'round-guard-old-summary-'));
   process.env.XDG_CONFIG_HOME = folder;

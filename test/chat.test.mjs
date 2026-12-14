@@ -53,7 +53,10 @@ test('Chat summary retains system instructions and complete tool exchanges', asy
   const marked = await hooks.onRequest({ model: 'selected/model', messages, stream: true, user: 'stable-user', stream_options: { include_usage: false } }, ctx);
   const { body } = route(marked, ctx);
   assert.equal(body.messages[0].role, 'system');
-  assert.match(body.messages[1].content, /Saved chat progress/);
+  assert.equal(body.messages[1].content, 'Complete the task.');
+  assert.equal(summaries.length, 0);
+  assert.ok(historyReplies(body, 'chat') < 95);
+  assert.ok(JSON.stringify(body.messages).includes('Read 0-0'));
   assert.equal(body.messages.at(-1).content, 'Continue the task.');
   const ids = new Set(body.messages.flatMap(m => (m.tool_calls || []).map(c => c.id)));
   assert.ok(body.messages.filter(m => m.role === 'tool').every(m => ids.has(m.tool_call_id)));

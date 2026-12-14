@@ -16,7 +16,7 @@ const bun = process.env.ROUND_GUARD_BUN || path.join(process.env.USERPROFILE, '.
 const captures = [];
 const sessionCounts = new Map();
 let rejectedAtLimit = 0;
-let summaryFailure = false;
+let summaryFailureStatus = 0;
 let summaryDelay = 0;
 let clientHandler;
 
@@ -61,7 +61,11 @@ const upstream = http.createServer(async (req, res) => {
     const exhausted = session && !summary && sessionCounts.get(key) > 100;
     if (exhausted) rejectedAtLimit++;
     const limit = exhausted || JSON.stringify(body.input || body.messages).includes('FIXTURE_LIMIT_ERROR');
-    if (limit || (summary && summaryFailure)) {
+    if (summary && summaryFailureStatus === 403) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ error: { code: 'client_not_allowed', message: 'Interactive clients only' } }));
+    }
+    if (limit || (summary && summaryFailureStatus === 400)) {
       res.writeHead(400, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ error: { type: 'invalid_request_error', code: 'session_limit', message: 'This session has reached the limit of 100 requests. Please compact your conversation.' } }));
     }
@@ -142,7 +146,7 @@ async function ask(protocol, model, items, session, stream = false) {
   const agent = { chat: 'antigravity', responses: 'codex', anthropic: 'claude' }[protocol];
   const response = await fetch(`${base}/v1/${endpoint}`, {
     method: 'POST', headers: {
-      'content-type': 'application/json', authorization: `Bearer magpie-${agent}`,
+      'content-type': 'application/json', authorization: `Bearer magpie-${agent}`, 'user-agent': `fixture-${agent}/1.0`,
       ...(session ? { 'x-magpie-session': session } : {}),
     }, body: JSON.stringify(body), signal: AbortSignal.timeout(40000),
   });
@@ -162,10 +166,11 @@ try {
     ...(id === 'chatselected' ? { chat: `http://127.0.0.1:${upstreamPort}/v1`, baseAPI: 'chat' } : {}),
   })) });
   assert.ok((await cli('data')).includes(config), '独立配置目录未生效');
-  await json(path.join(config, 'plugins.json'), { plugins: [{ spec: pluginRoot, options: {
+  const pluginSettings = { plugins: [{ spec: pluginRoot, options: {
     enabled: true, providers: ['selected', 'chatselected'], roundLimit: 95, fallbackAt: 97, backupModel: 'backup/model',
     gatewayTimeoutMs: Number(process.env.ROUND_GUARD_HOOK_BUDGET || 30000),
-  } }] });
+  } }] };
+  await json(path.join(config, 'plugins.json'), pluginSettings);
   gateway = spawn(magpie, ['serve', `--web=127.0.0.1:${webPort}`], { cwd: directory, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   for (const stream of [gateway.stdout, gateway.stderr]) stream.on('data', chunk => { log = (log + chunk).slice(-15000); });
   for (let i = 0; i < 150; i++) {
@@ -270,15 +275,46 @@ try {
     summaryDelay = 0;
     console.log('PASS 慢摘要跨钩子预算继续、普通请求暂停、重试复用同一次摘要');
   }
-  summaryFailure = true;
+  summaryFailureStatus = 400;
   const beforeFailure = captures.length;
   const firstFailure = await ask('responses', 'selected/model', longHistory, 'summary-failure');
   const secondFailure = await ask('responses', 'selected/model', longHistory, 'summary-failure');
   assert.equal(firstFailure.status, 503);
   assert.equal(secondFailure.status, 400);
   assert.equal(captures.slice(beforeFailure).filter(row => !row.body.instructions?.includes('Summarize this coding conversation')).length, 0);
-  summaryFailure = false;
   console.log('PASS 摘要失败有界重试、暂停转发原始旧历史');
+  summaryFailureStatus = 403;
+  const denied = await ask('responses', 'selected/model', longHistory, 'backup-denied', true);
+  assert.equal(denied.status, 200, JSON.stringify(denied));
+  assert.ok(JSON.stringify(captures.at(-1).body.input).includes('Earlier conversation records'));
+  console.log('PASS 备用模型 403 后同一次请求本地折叠');
+  pluginSettings.plugins[0].options.backupModel = '';
+  await json(path.join(config, 'plugins.json'), pluginSettings);
+  await delay(1500);
+  for (const protocol of ['responses', 'anthropic', 'chat']) {
+    const session = `local-${protocol}`;
+    const before = captures.length;
+    const plain = await ask(protocol, 'selected/model', oldHistory, session, true);
+    const folded = await ask(protocol, 'selected/model', longHistory, session, true);
+    assert.equal(plain.status, 200);
+    assert.equal(folded.status, 200, JSON.stringify(folded));
+    assert.equal(captures.length - before, 2, 'Unexpected extra upstream call');
+    const beforeUA = captures[before].headers['user-agent'];
+    const afterUA = captures.at(-1).headers['user-agent'];
+    assert.ok(beforeUA?.startsWith('fixture-'));
+    assert.equal(afterUA, beforeUA);
+    const upstream = captures.at(-1).body;
+    const delivered = upstream.input || upstream.messages;
+    assert.ok(JSON.stringify(delivered).includes('Earlier conversation records'));
+    assert.ok(delivered.filter(item => item.role === 'assistant').length < 95);
+    const continued = await ask(protocol, 'selected/model', [...longHistory, { role: 'assistant', content: 'Finished step' }, { role: 'user', content: 'Continue' }], session, true);
+    assert.equal(continued.status, 200);
+    assert.equal(captures.length - before, 3);
+    assert.equal(captures.at(-1).headers['user-agent'], beforeUA);
+    assert.ok(JSON.stringify(captures.at(-1).body).includes('Finished step'));
+    console.log(`PASS ${protocol} 本地折叠无额外模型请求，模拟上游 UA ${beforeUA} → ${afterUA}`);
+  }
+  summaryFailureStatus = 0;
   if (process.env.ROUND_GUARD_CODEX === '1') {
     const { runCodex } = await import('./codex-client.mjs');
     await runCodex({ directory, base, env, setHandler: handler => { clientHandler = handler; } });

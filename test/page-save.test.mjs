@@ -241,7 +241,7 @@ test('turning protection back on waits for a valid backup selection', async () =
   assert.match(page.status, /更改未保存/);
 });
 
-test('resuming with a disabled saved backup requires choosing a replacement or following the current model', async () => {
+test('resuming with a disabled saved backup requires choosing a replacement or local folding', async () => {
   const page = await settings();
   await page.pause();
   await page.save();
@@ -258,7 +258,7 @@ test('resuming with a disabled saved backup requires choosing a replacement or f
   assert.equal(page.options.backupModel, '');
 });
 
-test('an unreadable saved model list still allows picking providers and following the current model', async () => {
+test('an unreadable saved model list still allows picking providers and local folding', async () => {
   const page = await settings('saved/model', 'saved');
   const picker = page.element('#provider-picker');
   picker.open = true;
@@ -268,6 +268,7 @@ test('an unreadable saved model list still allows picking providers and followin
   await page.openModels();
   assert.equal(page.element('#model-provider').disabled, false);
   await page.browse('');
+  assert.equal(page.element('#model-selection').textContent, '本地折叠');
   await page.save();
   assert.deepEqual(page.options.providers, ['existing', 'new']);
   assert.equal(page.options.backupModel, '');

@@ -47,9 +47,9 @@
             <summary class="row">
               <span class="description">
                 <strong id="model-title">备用摘要模型</strong>
-                <span id="model-help" class="hint" aria-live="polite">默认用当前对话模型，也可单独指定。</span>
+                <span id="model-help" class="hint" aria-live="polite">默认在本地整理旧记录，无需额外调用模型。</span>
               </span>
-              <span class="choice"><span id="model-selection" class="truncate">跟随主模型</span></span>
+              <span class="choice"><span id="model-selection" class="truncate">本地折叠</span></span>
             </summary>
             <div class="tools model-controls">
               <label>供应商<select id="model-provider" disabled></select></label>
@@ -58,7 +58,7 @@
             </div>
           </details>
           <p id="model-warning" class="note" aria-live="polite" hidden></p>
-          <p id="model-disclosure" class="note hint" hidden>所选模型会收到需要压缩的会话内容，可能产生调用费用。</p>
+          <p id="model-disclosure" class="note hint" hidden>所选模型会收到待压缩的会话内容，可能产生费用。插件单独请求摘要时遇到 403，会改用本地折叠。</p>
         </div>
         <p id="catalog-error" role="alert" hidden></p>
         <p class="caption">支持 Codex、Claude 和反重力。反重力使用 Chat 协议时，请直接选择「供应商 / 模型」。</p>
@@ -71,7 +71,7 @@
             <span class="value">第 95 轮</span>
           </div>
           <div class="row">
-            <div><strong>摘要兜底</strong><p class="hint">若客户端尚未压缩，插件会生成摘要并保留最近的工具结果。</p></div>
+            <div><strong>压缩兜底</strong><p class="hint">若客户端仍发送长历史，默认把早期工具记录整理成文本，保留近期的调用和结果。选了备用模型时优先请求摘要。</p></div>
             <span class="value">第 97 轮</span>
           </div>
         </div>

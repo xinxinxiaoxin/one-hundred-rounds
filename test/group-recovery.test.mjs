@@ -32,7 +32,7 @@ function history(version = 'a') {
   return items;
 }
 
-const context = session => ({ protocol: 'responses', session, options: { providers: ['chosen'], roundLimit: 11, fallbackAt: 13, gatewayTimeoutMs: 1000 } });
+const context = session => ({ protocol: 'responses', session, options: { providers: ['chosen'], backupModel: 'backup/model', roundLimit: 11, fallbackAt: 13, gatewayTimeoutMs: 1000 } });
 const group = (ctx, input = history()) => hooks.onRequest({ model: 'group/work', input }, ctx);
 const direct = (ctx, input = history()) => hooks.onRequest({ model: 'chosen/model', input }, ctx);
 function delivered(ctx, request, provider = 'chosen') {
@@ -52,6 +52,21 @@ async function until(read) {
   }
   assert.fail('Expected asynchronous summary state was never reached');
 }
+
+test('groups fold long handoffs locally by default and persist only the selected route', async () => {
+  const ctx = context('local-group');
+  ctx.options.backupModel = '';
+  const before = summaries.length;
+  const request = await group(ctx);
+  const patch = request[MARKER].patches.chosen;
+  assert.ok(patch.compacted);
+  assert.ok(patch.requests < ctx.options.roundLimit);
+  await delivered(ctx, request);
+  const next = await group(ctx);
+  assert.equal(next[MARKER].patches.chosen.session, patch.session);
+  assert.equal(next[MARKER].patches.chosen.requests, patch.requests + 1);
+  assert.equal(summaries.length, before);
+});
 
 test('a pending group summary leaves other routes available, and old responses cannot restore the previous count', async () => {
   const ctx = context('pending-group');

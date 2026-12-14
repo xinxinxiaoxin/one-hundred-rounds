@@ -103,13 +103,13 @@ function modelPreview() {
   const [provider, ...id] = selectedModel.split('/');
   const name = catalog?.providers.find(row => row.id === provider)?.name;
   const modelName = selectedEntry?.name || id.join('/');
-  preview.textContent = name ? `${name} / ${modelName}` : selectedModel || '跟随主模型';
+  preview.textContent = name ? `${name} / ${modelName}` : selectedModel || '本地折叠';
   preview.title = selectedModel || preview.textContent;
   const warning = $('#model-warning');
   warning.hidden = !catalog || !modelValidationError;
   warning.textContent = warning.hidden ? '' : modelValidationError;
   $('#model-disclosure').hidden = !selectedModel;
-  modelHelp.textContent = selectedModel ? '仅在本插件压缩时使用所选模型。' : '默认用当前对话模型，也可单独指定。';
+  modelHelp.textContent = selectedModel ? '用于摘要兜底及符合条件的原生压缩。' : '默认在本地整理旧记录，无需额外调用模型。';
   if (!catalog) modelHelp.textContent = '目录暂不可用';
 }
 
@@ -135,7 +135,7 @@ async function renderModels() {
   modelOptions = [];
   backup.disabled = true;
   if (!provider) {
-    backup.replaceChildren(new Option(selectedModel ? '保留现有设置' : '使用当前对话模型', ''));
+    backup.replaceChildren(new Option(selectedModel ? '保留现有设置' : '无需选择模型', ''));
     return;
   }
   backup.replaceChildren(new Option('正在读取…', ''));
@@ -168,7 +168,7 @@ async function renderModels() {
 
 function setupModelProviders() {
   const choices = document.createDocumentFragment();
-  choices.append(new Option('跟随主模型', ''));
+  choices.append(new Option('本地折叠', ''));
   const selectedProvider = selectedModel.split('/', 1)[0];
   let found = false;
   for (const row of catalog.providers) {
@@ -245,7 +245,7 @@ async function checkSelectedModel(directory, inactive) {
       return checkSelectedModel(directory, inactive);
     }
     selectedEntry = entry;
-    modelValidationError = entry ? '' : `${model} 已停用。请选择其他模型或改为跟随主模型。`;
+    modelValidationError = entry ? '' : `${model} 已停用。请选择其他模型或改用本地折叠。`;
   } catch (error) {
     if (directory !== catalog || model !== selectedModel) return;
     modelValidationError = `备用模型暂时无法核对。${error.message}`;

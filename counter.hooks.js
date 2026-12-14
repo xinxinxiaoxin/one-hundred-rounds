@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { MARKER, optionsOf, handles, directProviderOf, hookWaitMs, compacting, historyReplies, windowIdentity, itemsOf, markerFrom } from './lib/policy.js';
 import { createStore, digest } from './lib/state.mjs';
-import { modelContext, summarize, matchesSummary, applySummary, summaryPrefix } from './lib/compact.mjs';
+import { modelContext, summarize, matchesSummary, applySummary, summaryPrefix, localFold } from './lib/compact.mjs';
 import { createSummaryJobs } from './lib/summary-jobs.mjs';
 
 const store = createStore();
@@ -77,12 +77,23 @@ function recordFailure(state, message, prefix) {
 
 function acceptSummary(state, summary, original, protocol) {
   if (!matchesSummary(original, summary)) throw new Error('待压缩历史已改变，请重试。');
+  const items = applySummary(original, summary);
   state.compact = summary;
-  state.requests = countReplies(applySummary(original, summary), protocol);
+  state.requests = countReplies(items, protocol);
   state.upstreamSession = randomUUID();
   delete state.error;
   delete state.failures;
   delete state.failedPrefix;
+  return { items, requests: state.requests, session: state.upstreamSession, compacted: true };
+}
+
+function needsLocalFold(state, backupModel) {
+  // Older versions persisted a rejected summary and blocked retries for a minute.
+  return !backupModel || (state.summaryModel === backupModel && state.error?.startsWith('摘要失败 (403)'));
+}
+
+function localPatch(state, original, protocol) {
+  return acceptSummary(state, localFold(original, protocol), original, protocol);
 }
 
 export async function onRequest(body, ctx) {
@@ -109,8 +120,10 @@ export async function onRequest(body, ctx) {
         state.upstreamSession ||= randomUUID();
         let patch = patchFor(state, original, ctx.protocol, historyCount);
         if (!native) {
-          if (patch.requests + 1 >= options.fallbackAt) {
-            const summaryModel = options.backupModel || body.model;
+          if (patch.requests + 1 >= options.fallbackAt && needsLocalFold(state, options.backupModel)) {
+            patch = localPatch(state, original, ctx.protocol);
+          } else if (patch.requests + 1 >= options.fallbackAt) {
+            const summaryModel = options.backupModel;
             clearFailure(state, summaryModel, original);
             if ((state.failures || 0) >= 2) return paused(body, `one hundred rounds 摘要失败。${state.error} 请检查备用模型，或一分钟后重试。`, 400);
             const source = summaryPrefix(original, patch.items || original, ctx.protocol);
@@ -120,8 +133,7 @@ export async function onRequest(body, ctx) {
               recordFailure(state, result.error, source);
               return paused(body, `one hundred rounds 摘要失败。${state.error}`, state.failures >= 2 ? 400 : 503);
             }
-            acceptSummary(state, result.summary, original, ctx.protocol);
-            patch = patchFor(state, original, ctx.protocol, historyCount);
+            patch = acceptSummary(state, result.summary, original, ctx.protocol);
           }
           patch.requests++;
         } else if (options.backupModel && (window.failed || patch.requests >= options.roundLimit)) {
@@ -135,7 +147,13 @@ export async function onRequest(body, ctx) {
         for (const id of options.providers) {
           const state = window.providers[id] ||= { requests: 0 };
           state.upstreamSession ||= randomUUID();
-          const patch = patchFor(matchingState(state, original), original, ctx.protocol, historyCount);
+          const matched = matchingState(state, original);
+          let patch = patchFor(matched, original, ctx.protocol, historyCount);
+          if (!native && patch.requests + 1 >= options.fallbackAt && needsLocalFold(matched, options.backupModel)) {
+            const folded = { ...matched };
+            patch = localPatch(folded, original, ctx.protocol);
+            patch.fold = folded.compact;
+          }
           patch.previousSession = state.upstreamSession;
           patch.requests++;
           mark.patches[id] = patch;
@@ -179,12 +197,13 @@ export async function onResponse(reply, ctx) {
     // matchingState assigned a fresh session when this request's history changed.
     if (patch.session !== state.upstreamSession) {
       delete state.compact;
+      if (patch.fold) state.compact = patch.fold;
       state.requests = 0;
       state.upstreamSession = patch.session;
     }
     state.model = report.model;
     state.requests = Math.max(state.requests + 1, report.requests);
-    const model = options.backupModel || report.model;
+    const model = options.backupModel;
     clearFailure(state, model, original);
     const jobKey = `${mark.key}/${report.provider}`;
     const current = groupSummaries.get(jobKey);
@@ -193,7 +212,7 @@ export async function onResponse(reply, ctx) {
       groupSummaries.delete(jobKey);
       current.controller.abort();
     }
-    if (ctx.success === false || state.requests < options.fallbackAt - 1 || (state.failures || 0) >= 2) return;
+    if (!model || ctx.success === false || state.requests < options.fallbackAt - 1 || (state.failures || 0) >= 2) return;
     const source = summaryPrefix(original, patch.items || original, ctx.protocol);
     const job = { model, source, controller: new AbortController() };
     groupSummaries.set(jobKey, job);
