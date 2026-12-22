@@ -7,7 +7,6 @@ import * as middleware from '../guard.middleware.js';
 import { historyReplies, compacting, windowIdentity, isRoundLimit, MARKER } from '../lib/policy.js';
 import { prefixCut, applySummary, matchesSummary } from '../lib/compact.mjs';
 import { createStore, digest } from '../lib/state.mjs';
-import { createSummaryJobs } from '../lib/summary-jobs.mjs';
 
 test('Codex 主会话和继承历史的子会话使用独立窗口', () => {
   const body = { model: 'first/gpt', input: [{ role: 'user', content: 'task' }], prompt_cache_key: 'parent' };
@@ -81,21 +80,13 @@ test('相同会话串行保存，重载后计数仍在', async () => {
   assert.equal(await restored.update('one', window => window.requests), 8);
 });
 
-test('摘要超出一次钩子的预算时复用同一次生成，等待期间不发普通请求', async () => {
-  const jobs = createSummaryJobs();
-  let finish;
-  let calls = 0;
-  const controller = new AbortController();
-  const makeSummary = () => { calls++; return new Promise(resolve => { finish = resolve; }); };
-  const first = jobs.wait('session', makeSummary, controller.signal);
-  await Promise.resolve();
-  controller.abort();
-  assert.deepEqual(await first, { pending: true });
-  finish({ text: 'summary' });
-  const result = await jobs.wait('session', makeSummary, new AbortController().signal);
-  assert.equal(result.summary.text, 'summary');
-  assert.equal(calls, 1);
-  const ctx = { state: {}, reject: (status, message) => ({ status, message }) };
-  const rejected = middleware.onRequest({ [MARKER]: { hold: { status: 503, message: '摘要进行中' } } }, ctx);
-  assert.equal(rejected.status, 503);
+test('旧会话摘要不会串到另一个 Claude 原生压缩窗口', () => {
+  const ctx = { protocol: 'anthropic', session: 'shared' };
+  const window = signature => ({ messages: [
+    { role: 'assistant', content: [{ type: 'compaction', signature, content: 'Continue the assignment' }] },
+    { role: 'user', content: 'Continue' },
+  ] });
+  const current = window('first');
+  assert.notEqual(windowIdentity(current, ctx), windowIdentity(window('next'), ctx));
+  assert.equal(historyReplies(current, 'anthropic'), 0);
 });

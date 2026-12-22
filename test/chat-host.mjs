@@ -57,13 +57,15 @@ export async function runChat({ ask, captures }) {
     if (untouched.body.usage) assert.equal(untouched.body.usage.prompt_tokens, 100);
   }
   const groupHistory = [{ role: 'user', content: 'Finish the group task.' }];
-  for (let i = 0; i < 95; i++) groupHistory.push({ role: 'assistant', content: `Step ${i}` }, { role: 'user', content: 'Continue.' });
+  for (let i = 0; i < 96; i++) groupHistory.push({ role: 'assistant', content: `Step ${i}` }, { role: 'user', content: 'Continue.' });
+  const beforeGroup = captures.length;
   const group = await ask('chat', 'group/protected', groupHistory, 'chat-group', true);
   assert.equal(group.status, 200);
-  assert.ok(!JSON.stringify(captures.at(-1).body).includes('SUMMARY_OK'));
-  assert.equal(captures.at(-1).body.prompt_cache_key, 'chat-group');
+  assert.equal(captures.length - beforeGroup, 1, 'Chat groups must fold locally even with a backup model');
+  assert.ok(JSON.stringify(captures.at(-1).body.input).includes('Earlier conversation records'));
+  assert.notEqual(captures.at(-1).body.prompt_cache_key, 'chat-group');
   const limit = await ask('chat', 'selected/model', [{ role: 'user', content: 'FIXTURE_LIMIT_ERROR' }], 'chat-limit');
   assert.equal(limit.status, 400);
   assert.equal(limit.body.error.code, 'context_length_exceeded');
-  console.log('PASS Chat unselected providers, group passthrough and context-limit errors');
+  console.log('PASS Chat unselected providers, local group folding with a backup and context-limit errors');
 }

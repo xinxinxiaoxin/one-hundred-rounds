@@ -39,7 +39,7 @@ function route(marked, ctx, provider = 'selected') {
 test('Chat protection follows selection and counts parallel tools once', () => {
   assert.equal(handles({ model: 'selected/model' }, context('selected'), options), true);
   assert.equal(handles({ model: 'untouched/model' }, context('untouched'), options), false);
-  assert.equal(handles({ model: 'group/work' }, context('group'), options), false);
+  assert.equal(handles({ model: 'group/work' }, context('group'), options), true);
   assert.equal(handles({ model: 'selected/model' }, context('off'), optionsOf({ providers: ['selected'], enabled: false })), false);
   assert.equal(historyReplies({ messages: history(96) }, 'chat'), 96);
 });
@@ -82,7 +82,8 @@ test('Chat usage signals work in unnamed SSE chunks and JSON without altering co
     assert.equal(result.usage.prompt_tokens, 200001);
     assert.equal(result.usage.total_tokens, 200006);
     assert.equal(result.usage.completion_tokens, 5);
-    assert.equal(result.usage[MARKER].requests, 95);
+    assert.equal(marked[MARKER].patches.selected.requests, 95);
+    assert.equal(result.usage[MARKER], undefined);
     const delta = { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '{' } }] } }] };
     const original = structuredClone(delta);
     assert.equal(guard.onEvent(delta, mw), undefined);

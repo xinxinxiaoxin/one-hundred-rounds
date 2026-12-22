@@ -1,4 +1,5 @@
-import { MARKER, markerFrom, compacting, isRoundLimit, CODEX_COMPACT, CLAUDE_COMPACT, optionsOf, handles, directProviderOf, historyReplies } from './lib/policy.js';
+import { MARKER, markerFrom, compacting, isRoundLimit, CODEX_COMPACT, CLAUDE_COMPACT, optionsOf, handles, directProviderOf, historyReplies, itemsOf } from './lib/policy.js';
+import { applySummary, localCut } from './lib/history.js';
 
 function visitLastUserText(body, protocol, visit) {
   if (protocol === 'responses' && typeof body.input === 'string') return visit(body, 'input', 0);
@@ -17,8 +18,8 @@ function visitLastUserText(body, protocol, visit) {
 
 function applyPatch(body, protocol, patch) {
   if (!patch) return false;
-  if (patch.items) {
-    body[protocol === 'responses' ? 'input' : 'messages'] = patch.items;
+  if (patch.compact) {
+    body[protocol === 'responses' ? 'input' : 'messages'] = applySummary(itemsOf(body, protocol), patch.compact);
     delete body.previous_response_id;
   }
   if (patch.session) {
@@ -32,20 +33,36 @@ function applyPatch(body, protocol, patch) {
       } catch { /* Older clients use an opaque user identifier. */ }
     }
   }
-  return Boolean(patch.items || patch.session);
+  return Boolean(patch.compact || patch.session);
+}
+
+// Magpie runs this hook even while Bun starts or its counter file is unavailable.
+// In that case only the history in the current request is known.
+function historyGuard(body, ctx) {
+  const options = optionsOf(ctx.options);
+  if (!handles(body, ctx, options) || compacting(body, ctx)) return;
+  const requests = historyReplies(body, ctx.protocol) + 1;
+  if (requests < options.roundLimit) return;
+  const patches = {};
+  if (requests >= options.fallbackAt) {
+    const cut = localCut(itemsOf(body, ctx.protocol));
+    const remaining = historyReplies(body, ctx.protocol, cut) + 1;
+    for (const id of options.providers) {
+      // The middleware runtime lacks node:crypto. These are only cache window IDs.
+      const session = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, letter => {
+        const digit = Math.floor(Math.random() * 16);
+        return (letter === 'x' ? digit : (digit & 3) | 8).toString(16);
+      });
+      patches[id] = { session, requests: remaining, compact: cut ? { local: true, cut } : undefined };
+    }
+  }
+  return { providers: options.providers, roundLimit: options.roundLimit, requests, patches };
 }
 
 export function onRequest(body, ctx) {
-  const options = optionsOf(ctx.options);
-  const mark = markerFrom(body);
-  if (!mark) {
-    if (handles(body, ctx, options) && directProviderOf(body.model, options.providers) && !compacting(body, ctx) && historyReplies(body, ctx.protocol) + 1 >= options.fallbackAt) {
-      return ctx.reject(503, 'one hundred rounds 保护钩子尚未就绪，请稍后重试。');
-    }
-    return;
-  }
+  const mark = markerFrom(body) || historyGuard(body, ctx);
+  if (!mark) return;
   delete body[MARKER];
-  if (mark.hold) return ctx.reject(mark.hold.status, mark.hold.message);
   ctx.state.guard = mark;
   if (mark.native) {
     if (mark.backupModel) body.model = mark.backupModel;
@@ -100,7 +117,9 @@ function signal(usage, ctx) {
   if (!ctx.state.active || !usage) return;
   const patch = ctx.state.patch;
   const requests = patch?.requests || mark.requests;
-  usage[MARKER] = { provider: ctx.state.provider.id, model: `${ctx.state.provider.id}/${ctx.state.provider.model}`, requests, compacted: patch?.compacted === true };
+  if (mark.sequence && !(ctx.protocol === 'anthropic' && ctx.stream)) {
+    usage[MARKER] = { provider: ctx.state.provider.id };
+  }
   if (requests < mark.roundLimit) return;
   // The signal remains usable for callable models omitted from the model catalog.
   const context = mark.context || 10000000;
@@ -122,7 +141,8 @@ function translateError(error, ctx) {
 export function onEvent(event, ctx) {
   if (!ctx.state.active) return;
   if (ctx.protocol === 'chat' && event.usage) { signal(event.usage, ctx); return event; }
-  if (event.type === 'response.completed' && event.response?.status === 'completed') {
+  if (event.type === 'response.completed' && event.response && !event.response.error &&
+      (!event.response.status || event.response.status === 'completed')) {
     signal(event.response.usage, ctx);
     return event;
   }

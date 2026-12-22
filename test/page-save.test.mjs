@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 
 const app = await readFile(new URL('../ui/app.js', import.meta.url), 'utf8');
+const catalogScript = await readFile(new URL('../ui/catalog.js', import.meta.url), 'utf8');
 
 class Element {
   children = [];
@@ -41,6 +42,20 @@ async function settings(backupModel = 'saved/model', unavailableProvider) {
   };
   let options = { enabled: true, providers: ['existing'], backupModel };
   let writes = 0;
+  let concurrentWrite;
+  const bridge = {
+    get: async () => structuredClone(options),
+    async set(next) {
+      if (concurrentWrite) {
+        options = { ...options, ...concurrentWrite };
+        concurrentWrite = undefined;
+        throw new Error('a page sets its options once a second at most');
+      }
+      writes++;
+      options = structuredClone(next);
+      return structuredClone(options);
+    },
+  };
   const modelReads = [];
   const catalogReads = [];
   let onVisibility;
@@ -60,7 +75,7 @@ async function settings(backupModel = 'saved/model', unavailableProvider) {
     magpie: {
       ready: Promise.resolve(),
       onVisibility: handler => { onVisibility = handler; },
-      options: { get: async () => structuredClone(options) },
+      options: bridge,
     },
     initializeCatalog: async () => false,
     requestCatalog: async confirmCurrent => {
@@ -74,15 +89,23 @@ async function settings(backupModel = 'saved/model', unavailableProvider) {
       if (!directory.providers.some(row => row.id === provider)) return [];
       return [{ id: `${provider}/model`, name: 'Model', provider }];
     },
-    updateOptions: async merge => {
-      writes++;
-      options = structuredClone(merge(options));
-      return options;
-    },
+    updateOptions: vm.runInNewContext(catalogScript + '\nupdateOptions', {
+      magpie: { options: bridge }, setTimeout: callback => callback(),
+    }),
   });
   return {
     active, element, modelReads, catalogReads,
     visibility: visible => onVisibility(visible),
+    onNextWrite: change => { concurrentWrite = change; },
+    openProviders() {
+      const picker = element('#provider-picker');
+      if (picker.open) {
+        picker.open = false;
+        picker.listeners.toggle();
+      }
+      picker.open = true;
+      picker.listeners.toggle();
+    },
     chooseProvider(id, checked = true) {
       return element('#providers').listeners.change({ target: { value: id, checked } });
     },
@@ -125,6 +148,72 @@ test('the model picker loads only the browsed provider and saves a fully qualifi
   await page.save();
   assert.equal(page.options.backupModel, 'new/model');
   assert.deepEqual(page.options.providers, ['existing']);
+});
+
+test('reopening promotes checked providers without moving rows during edits or keeping a stale search', async () => {
+  const page = await settings('');
+  const extra = ['one', 'two', 'three'].map(id => ({ id, name: id, modelCount: 1 }));
+  page.directory({ ...page.active, revision: 2, providers: [...page.active.providers, ...extra] });
+  await page.refresh();
+  page.openProviders();
+  const list = page.element('#providers');
+  const ids = () => list.children.map(label => label.children[0].value);
+  const initial = ids();
+  assert.equal(initial[0], 'existing');
+  const row = list.children.at(-1);
+  page.chooseProvider('three');
+  assert.deepEqual(ids(), initial);
+  const search = page.element('#provider-search');
+  search.value = 'new';
+  search.listeners.input();
+  assert.equal(row.hidden, true);
+  assert.match(page.element('#provider-empty').textContent, /2 家已选/);
+  page.openProviders();
+  assert.equal(search.value, '');
+  assert.equal(list.children[1], row);
+  assert.equal(row.hidden, false);
+  assert.deepEqual(ids().slice(0, 2), ['existing', 'three']);
+  page.chooseProvider('existing', false);
+  await page.save();
+  page.openProviders();
+  assert.equal(list.children[0], row);
+  assert.deepEqual(page.options.providers, ['three']);
+});
+
+test('a resumed page validates the backup introduced by a competing write and can switch to local folding', async () => {
+  const page = await settings('');
+  await page.pause();
+  await page.save();
+  await page.openModels();
+  page.element('#enabled').checked = true;
+  page.onNextWrite({ backupModel: 'disabled/model' });
+  await page.save();
+  assert.equal(page.options.enabled, false);
+  assert.equal(page.options.backupModel, 'disabled/model');
+  assert.equal(page.writes, 1);
+  assert.match(page.status, /disabled\/model 已停用.*未保存/);
+  assert.equal(page.element('#model-provider').selectedIndex, -1);
+  assert.deepEqual(page.catalogReads, [false, true]);
+  await page.browse('');
+  await page.save();
+  assert.equal(page.options.enabled, true);
+  assert.equal(page.options.backupModel, '');
+});
+
+test('adding protection checks the latest backup before writing and preserves the draft while replacing it', async () => {
+  const page = await settings('');
+  page.options.backupModel = 'disabled/model';
+  page.chooseProvider('new');
+  await page.save();
+  assert.equal(page.writes, 0);
+  assert.match(page.element('#model-warning').textContent, /disabled\/model 已停用/);
+  assert.equal(page.element('#provider-count').textContent, '已选 2 / 4 家');
+  await page.openModels();
+  await page.browse('other');
+  await page.chooseModel('other/model');
+  await page.save();
+  assert.deepEqual(page.options.providers, ['existing', 'new']);
+  assert.equal(page.options.backupModel, 'other/model');
 });
 
 test('returning to the page refreshes the published index and preserves valid drafts', async () => {

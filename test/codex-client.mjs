@@ -33,8 +33,10 @@ const message = text => ({ id: `msg_${randomUUID()}`, type: 'message', role: 'as
 
 export async function runCodex({ directory, base, env, setHandler }) {
   const clientHome = path.join(directory, 'codex-home');
+  const temp = path.join(directory, 'codex-temp');
   const work = path.join(directory, 'client-work');
   await mkdir(clientHome);
+  await mkdir(temp);
   await mkdir(work);
   const tile = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAAlSURBVChTfcixDQAADMIw/n+aziRSBy9O0v4UpCAFKUhBClKsA0NXf4GI4kbyAAAAAElFTkSuQmCC', 'base64');
   const imagePaths = Array.from({ length: 102 }, (_, i) => path.join(work, `tile-${i + 1}.png`));
@@ -110,6 +112,7 @@ supports_websockets = false
         const wait = tools.find(tool => /(^|__)(wait|wait_agent)$/.test(tool.name));
         if (!wait) await writeFile(path.join(directory, 'codex-tools.json'), JSON.stringify(tools, null, 2));
         const outputs = (body.input || []).filter(item => item.type === 'function_call_output').map(item => textOf(item.output)).join('\n');
+        assert.doesNotMatch(outputs, /"errored"\s*:/, 'Codex 子代理已报错终止。' + outputs.slice(-800));
         agentId ||= outputs.match(/"agent_id"\s*:\s*"([^"]+)"/)?.[1];
         if (!agentId) await writeFile(path.join(directory, 'codex-parent-request.json'), JSON.stringify(body, null, 2));
         assert.ok(agentId, '未取得已创建的子代理ID');
@@ -118,9 +121,9 @@ supports_websockets = false
       return true;
     } catch (error) { failure = error; res.writeHead(400); res.end(error.message); return true; }
   });
-  const executable = process.env.ROUND_GUARD_CODEX_BIN || 'C:/Program Files/WindowsApps/OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0/app/resources/codex.exe';
+  const executable = process.env.ROUND_GUARD_CODEX_BIN || 'codex.exe';
   const childProcess = spawn(executable, ['exec', '--skip-git-repo-check', '--json', '-C', work, 'Spawn one subagent for ROUNDGUARD_CHILD, wait for it to finish, and report its result.'], {
-    env: { ...env, CODEX_HOME: clientHome, PATH: process.env.PATH }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    cwd: work, env: { ...env, CODEX_HOME: clientHome, TEMP: temp, TMP: temp, PATH: process.env.PATH }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';
   let stderr = '';

@@ -2,98 +2,163 @@ import { randomUUID } from 'node:crypto';
 import { MARKER, optionsOf, handles, directProviderOf, hookWaitMs, compacting, historyReplies, windowIdentity, itemsOf, markerFrom } from './lib/policy.js';
 import { createStore, digest } from './lib/state.mjs';
 import { modelContext, summarize, matchesSummary, applySummary, summaryPrefix, localFold } from './lib/compact.mjs';
-import { createSummaryJobs } from './lib/summary-jobs.mjs';
 
 const store = createStore();
-const jobs = createSummaryJobs();
 const groupSummaries = new Map();
 const contexts = new Map();
 
-async function contextFor(model, signal, deadline) {
-  const cached = contexts.get(model);
-  if (cached && Date.now() - cached.at < 60000) return cached.value;
-  const waitMs = Math.min(1000, Math.floor((deadline - Date.now()) / 2));
-  if (waitMs <= 0) return 0;
-  const timeout = AbortSignal.timeout(waitMs);
-  let value;
-  try { value = await modelContext(model, AbortSignal.any([signal, timeout])); }
-  catch (error) { if (timeout.aborted) return 0; throw error; }
-  if (contexts.size >= 512) contexts.delete(contexts.keys().next().value);
-  contexts.set(model, { value, at: Date.now() });
-  return value;
-}
-
-async function withinBudget(work, signal, pending) {
-  if (signal.aborted) return pending;
+async function withinBudget(work, signal, fallback) {
+  if (signal.aborted) return fallback;
   let cancel;
   const expired = new Promise(resolve => {
-    cancel = () => resolve(pending);
+    cancel = () => resolve(fallback);
     signal.addEventListener('abort', cancel, { once: true });
   });
   try { return await Promise.race([work, expired]); }
   finally { signal.removeEventListener('abort', cancel); }
 }
 
-function paused(body, message = 'one hundred rounds 正在准备会话摘要，请稍后重试。', status = 503) {
-  return { ...body, [MARKER]: { hold: { status, message } } };
-}
-
-function matchingState(state, items) {
-  if (state.compact && !matchesSummary(items, state.compact)) {
-    return { requests: 0, model: state.model, upstreamSession: randomUUID() };
+// Share the lookup across simultaneous turns. A slow catalog must not hold up the task.
+function contextFor(model, deadline, signal) {
+  const waitMs = Math.min(150, Math.floor((deadline - Date.now()) / 2));
+  if (waitMs <= 0) return 0;
+  let cached = contexts.get(model);
+  if (!cached || Date.now() - cached.at >= 60000) {
+    if (contexts.size >= 512) contexts.delete(contexts.keys().next().value);
+    const timeout = AbortSignal.any([signal, AbortSignal.timeout(1000)]);
+    const value = modelContext(model, timeout).catch(() => {
+      contexts.delete(model);
+      return 0;
+    });
+    cached = { value, at: Date.now() };
+    contexts.set(model, cached);
   }
-  return state;
+  return withinBudget(cached.value, AbortSignal.any([signal, AbortSignal.timeout(waitMs)]), 0);
 }
 
-function patchFor(state, items, protocol, historyCount) {
-  const effective = state.compact ? applySummary(items, state.compact) : undefined;
+// Only the cut and optional summary cross into Magpie's middleware. Large tool
+// outputs and images stay in the original request until a provider is selected.
+function patchFor(state, history) {
+  const compact = state.compact;
+  const { body, protocol, replies } = history;
+  const remaining = compact ? historyReplies(body, protocol, compact.cut) : replies;
   return {
-    requests: Math.max(state.requests, effective ? countReplies(effective, protocol) : historyCount),
-    items: effective,
+    requests: Math.max(state.requests, remaining),
     session: state.upstreamSession,
-    compacted: Boolean(state.compact),
+    compact,
   };
 }
 
-function countReplies(items, protocol) {
-  return historyReplies({ [protocol === 'responses' ? 'input' : 'messages']: items }, protocol);
+function newSession() {
+  return { requests: 0, upstreamSession: randomUUID() };
 }
 
-function clearFailure(state, model, items) {
-  if (state.summaryModel !== model || Date.now() - (state.errorAt || 0) >= 60000 || (state.failedPrefix && !matchesSummary(items, state.failedPrefix))) {
-    delete state.failures;
-    delete state.error;
-    delete state.failedPrefix;
+function matchingState(state, history) {
+  if (!Number.isSafeInteger(state?.requests) || state.requests < 0) return newSession();
+  const compact = state.compact;
+  if (compact) {
+    const key = compact.prefix + '/' + compact.cut + (compact.local ? '/local' : '/summary');
+    if (!history.matches.has(key)) history.matches.set(key, matchesSummary(history.items, compact));
+    if (!history.matches.get(key)) return newSession();
   }
-  state.summaryModel = model;
+  state.upstreamSession ||= randomUUID();
+  return state;
 }
 
-function recordFailure(state, message, prefix) {
-  state.error = message;
-  state.errorAt = Date.now();
-  state.failures = (state.failures || 0) + 1;
-  state.failedPrefix = prefix;
+function folded(history) {
+  history.fold ||= localFold(history.items, history.protocol);
+  return history.fold;
 }
 
-function acceptSummary(state, summary, original, protocol) {
-  if (!matchesSummary(original, summary)) throw new Error('待压缩历史已改变，请重试。');
-  const items = applySummary(original, summary);
-  state.compact = summary;
-  state.requests = countReplies(items, protocol);
-  state.upstreamSession = randomUUID();
-  delete state.error;
-  delete state.failures;
-  delete state.failedPrefix;
-  return { items, requests: state.requests, session: state.upstreamSession, compacted: true };
+function compactedState(history, summary) {
+  const state = newSession();
+  // Session-only turns can have no earlier reply to replace. In particular,
+  // keep a Responses continuation's previous_response_id in this case.
+  if (summary.cut && history.replies) state.compact = summary;
+  return state;
 }
 
-function needsLocalFold(state, backupModel) {
-  // Older versions persisted a rejected summary and blocked retries for a minute.
-  return !backupModel || (state.summaryModel === backupModel && state.error?.startsWith('摘要失败 (403)'));
+async function directSummary(history, ctx, state, model, deadline) {
+  // Leave time to fold and commit locally, including when the backup never replies.
+  const remaining = deadline - Date.now();
+  const timeout = remaining - Math.max(30, Math.min(1000, Math.ceil(remaining / 4)));
+  const previouslyDenied = state.summaryModel === model && state.error?.startsWith('摘要失败 (403)');
+  if (model && history.replies && !previouslyDenied && timeout > 0) {
+    const timer = AbortSignal.timeout(Math.min(8000, timeout));
+    const signal = ctx.signal ? AbortSignal.any([ctx.signal, timer]) : timer;
+    try {
+      const work = summarize(history.body, ctx.protocol, state.compact, model, signal);
+      const result = await withinBudget(work, signal);
+      if (result && (result.local || matchesSummary(history.items, result))) return result;
+    } catch {
+      // A summary outage must not turn into an error on the user's task request.
+      console.warn('one hundred rounds 备用摘要不可用，已改用本地折叠。');
+    }
+  }
+  return folded(history);
 }
 
-function localPatch(state, original, protocol) {
-  return acceptSummary(state, localFold(original, protocol), original, protocol);
+async function prepareDirect(window, history, ctx, mark, options, deadline) {
+  const id = mark.directProvider;
+  let state = matchingState(window.providers[id], history);
+  let patch = patchFor(state, history);
+  if (mark.native) {
+    if (options.backupModel && (window.failed || patch.requests >= options.roundLimit)) mark.backupModel = options.backupModel;
+  } else {
+    if (patch.requests + 1 >= options.fallbackAt) {
+      const summary = await directSummary(history, ctx, state, options.backupModel, deadline);
+      state = compactedState(history, summary);
+      patch = patchFor(state, history);
+    }
+    state.requests = ++patch.requests;
+    delete window.failed;
+  }
+  window.providers[id] = state;
+  mark.patches[id] = patch;
+  mark.requests = patch.requests;
+}
+
+// Magpie rebuilds streamed Chat usage and drops provider reports. Count the
+// group's turns at dispatch, using one local cut and separate provider sessions.
+function prepareChatGroup(window, history, mark, options) {
+  let state = matchingState(window.chat, history);
+  let patch = patchFor(state, history);
+  if (!mark.native && patch.requests + 1 >= options.fallbackAt) {
+    state = compactedState(history, folded(history));
+    patch = patchFor(state, history);
+  }
+  if (window.chat !== state) window.providers = {};
+  window.chat = state;
+  if (!mark.native) state.requests = ++patch.requests;
+  for (const id of options.providers) {
+    const member = window.providers[id] ||= newSession();
+    mark.patches[id] = { ...patch, session: member.upstreamSession };
+  }
+}
+
+function prepareGroup(window, history, mark, options) {
+  window.requests = Number.isSafeInteger(window.requests) ? window.requests + 1 : 1;
+  mark.sequence = window.requests;
+  for (const id of options.providers) {
+    const current = window.providers[id] ||= newSession();
+    let member = matchingState(current.proposed || current, history);
+    let patch = patchFor(member, history);
+    if (mark.native) {
+      mark.patches[id] = patch;
+      continue;
+    }
+    // Keep the last confirmed session until this member actually answers. The
+    // tentative one also bounds the count when usage reports never arrive.
+    if (Math.max(patch.requests, member.requests + (member.pending || 0)) + 1 >= options.fallbackAt) {
+      member = compactedState(history, folded(history));
+      patch = patchFor(member, history);
+    }
+    if (member !== current) current.proposed = member;
+    member.pending = (member.pending || 0) + 1;
+    patch.confirmed = patch.requests + 1;
+    patch.requests = Math.max(patch.confirmed, member.requests + member.pending);
+    mark.patches[id] = patch;
+  }
 }
 
 export async function onRequest(body, ctx) {
@@ -101,133 +166,105 @@ export async function onRequest(body, ctx) {
   if (!handles(body, ctx, options)) return;
   const directProvider = directProviderOf(body.model, options.providers);
   const key = digest(windowIdentity(body, ctx));
+  const legacyKey = ctx.protocol === 'responses' && body.client_metadata?.['x-codex-window-id']
+    ? () => digest(windowIdentity(body, ctx, true)) : undefined;
   const budget = hookWaitMs(ctx.options);
   const deadline = Date.now() + budget;
-  const signal = AbortSignal.any([ctx.signal || new AbortController().signal, AbortSignal.timeout(budget)]);
-  const hold = directProvider ? paused(body) : undefined;
+  const timer = AbortSignal.timeout(budget);
+  const signal = ctx.signal ? AbortSignal.any([ctx.signal, timer]) : timer;
+  if (signal.aborted) return;
   try {
     const work = store.update(key, async window => {
-      if (signal.aborted) return hold;
-      const original = itemsOf(body, ctx.protocol);
-      const native = compacting(body, ctx);
-      const historyCount = historyReplies(body, ctx.protocol);
-      const mark = { key, native, providers: options.providers, requests: historyCount + 1, roundLimit: options.roundLimit, fallbackAt: options.fallbackAt, patches: {}, context: 0, directProvider };
-      if (directProvider) {
-        const previous = window.providers[directProvider] || { requests: 0, model: body.model };
-        const state = matchingState(previous, original);
-        window.providers[directProvider] = state;
-        // Clients can send their parent's session ID on independent child windows.
-        state.upstreamSession ||= randomUUID();
-        let patch = patchFor(state, original, ctx.protocol, historyCount);
-        if (!native) {
-          if (patch.requests + 1 >= options.fallbackAt && needsLocalFold(state, options.backupModel)) {
-            patch = localPatch(state, original, ctx.protocol);
-          } else if (patch.requests + 1 >= options.fallbackAt) {
-            const summaryModel = options.backupModel;
-            clearFailure(state, summaryModel, original);
-            if ((state.failures || 0) >= 2) return paused(body, `one hundred rounds 摘要失败。${state.error} 请检查备用模型，或一分钟后重试。`, 400);
-            const source = summaryPrefix(original, patch.items || original, ctx.protocol);
-            const result = await jobs.wait(`${key}/${directProvider}/${summaryModel}/${source.prefix}`, () => summarize(body, ctx.protocol, state.compact, summaryModel, AbortSignal.timeout(180000)), signal);
-            if (result.pending) return hold;
-            if (result.error) {
-              recordFailure(state, result.error, source);
-              return paused(body, `one hundred rounds 摘要失败。${state.error}`, state.failures >= 2 ? 400 : 503);
-            }
-            patch = acceptSummary(state, result.summary, original, ctx.protocol);
-          }
-          patch.requests++;
-        } else if (options.backupModel && (window.failed || patch.requests >= options.roundLimit)) {
-          mark.backupModel = options.backupModel;
-        }
-        mark.patches[directProvider] = patch;
-        mark.requests = patch.requests;
-      } else {
-        // Only prepare summaries after a selected group member actually answers.
-        mark.sequence = ++window.requests;
-        for (const id of options.providers) {
-          const state = window.providers[id] ||= { requests: 0 };
-          state.upstreamSession ||= randomUUID();
-          const matched = matchingState(state, original);
-          let patch = patchFor(matched, original, ctx.protocol, historyCount);
-          if (!native && patch.requests + 1 >= options.fallbackAt && needsLocalFold(matched, options.backupModel)) {
-            const folded = { ...matched };
-            patch = localPatch(folded, original, ctx.protocol);
-            patch.fold = folded.compact;
-          }
-          patch.previousSession = state.upstreamSession;
-          patch.requests++;
-          mark.patches[id] = patch;
-        }
+      signal.throwIfAborted();
+      const protocol = ctx.protocol;
+      const history = { body, protocol, items: itemsOf(body, protocol), replies: historyReplies(body, protocol), matches: new Map() };
+      const mark = { key, native: compacting(body, ctx), providers: options.providers, roundLimit: options.roundLimit, patches: {}, context: 0, directProvider };
+      if (directProvider) await prepareDirect(window, history, ctx, mark, options, deadline);
+      else if (protocol === 'chat') prepareChatGroup(window, history, mark, options);
+      else prepareGroup(window, history, mark, options);
+      if (!mark.native && Object.values(mark.patches).some(patch => patch.requests >= options.roundLimit)) {
+        mark.context = await contextFor(body.model, deadline, signal);
       }
-      if (!native && (mark.requests >= options.roundLimit || Object.values(mark.patches).some(patch => patch.requests >= options.roundLimit))) {
-        try { mark.context = await contextFor(body.model, signal, deadline); }
-        catch (error) { console.warn(`one hundred rounds 模型信息读取失败。${error.message}`); }
-      }
-      if (signal.aborted) return hold;
-      if (directProvider && !native) window.providers[directProvider].requests = mark.requests;
+      signal.throwIfAborted();
       return { ...body, [MARKER]: mark };
-    });
-    return await withinBudget(work, signal, hold);
+    }, legacyKey);
+    return await withinBudget(work, signal);
   } catch (error) {
-    console.warn(`one hundred rounds 无法准备保护状态。${error.message}`);
-    return directProvider ? paused(body, `one hundred rounds 无法准备保护状态。${error.message}`) : undefined;
+    // The synchronous middleware can still protect the visible history.
+    console.warn('one hundred rounds 使用当前历史估算轮次。', error.code || error.name);
   }
+}
+
+// Only a confirmed, successful group member may send history to the configured
+// backup. If its reply is late the next turn already has a local fallback.
+function scheduleSummary(mark, state, provider, request, protocol, options) {
+  const key = mark.key + '/' + provider;
+  const model = options.backupModel;
+  const original = itemsOf(request, protocol);
+  const current = groupSummaries.get(key);
+  if (current) {
+    if (current.session === state.upstreamSession && current.model === model && matchesSummary(original, current.source)) return;
+    groupSummaries.delete(key);
+    current.controller.abort();
+  }
+  if (!model || state.requests < options.fallbackAt - 1 || !historyReplies(request, protocol)) return;
+  const effective = state.compact ? applySummary(original, state.compact) : original;
+  const source = summaryPrefix(original, effective, protocol);
+  const job = { model, source, session: state.upstreamSession, controller: new AbortController() };
+  groupSummaries.set(key, job);
+  const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(8000)]);
+  summarize(request, protocol, state.compact, model, signal).then(summary => {
+    if (signal.aborted || groupSummaries.get(key) !== job || !matchesSummary(original, summary)) return;
+    return store.update(mark.key, latest => {
+      const member = latest.providers[provider];
+      if (signal.aborted || groupSummaries.get(key) !== job || member?.upstreamSession !== job.session || member.proposed) return;
+      latest.providers[provider] = {
+        ...newSession(), compact: summary, lastSequence: member.lastSequence,
+        requests: historyReplies(request, protocol, summary.cut),
+      };
+    });
+  }).catch(error => {
+    if (!job.controller.signal.aborted) console.warn('one hundred rounds 路由组摘要不可用，将使用本地折叠。', error.code || error.name);
+  }).finally(() => {
+    if (groupSummaries.get(key) === job) groupSummaries.delete(key);
+  });
 }
 
 export async function onResponse(reply, ctx) {
   const request = ctx.request || {};
   const mark = markerFrom(request);
-  const report = reply?.usage?.[MARKER];
-  if (!mark?.key || mark.hold || mark.native) return;
+  if (!mark?.key || mark.native || ctx.protocol === 'chat') return;
   const options = optionsOf(ctx.options);
-  if (!options.enabled || (!mark.directProvider && !options.providers.includes(report?.provider))) return;
-  await store.update(mark.key, window => {
-    window.failed = ctx.success === false;
-    if (!report?.provider || !options.providers.includes(report.provider)) return;
-    const state = window.providers[report.provider] ||= { requests: 0 };
-    if (mark.directProvider) return;
-    const original = itemsOf(request, ctx.protocol);
-    const patch = mark.patches[report.provider];
-    if (!patch || (patch.previousSession !== state.upstreamSession && patch.session !== state.upstreamSession)) return;
-    if (mark.sequence < state.lastSequence) {
-      if (patch.session === state.upstreamSession) state.requests++;
-      return;
-    }
-    state.lastSequence = mark.sequence;
-    // matchingState assigned a fresh session when this request's history changed.
-    if (patch.session !== state.upstreamSession) {
-      delete state.compact;
-      if (patch.fold) state.compact = patch.fold;
-      state.requests = 0;
-      state.upstreamSession = patch.session;
-    }
-    state.model = report.model;
-    state.requests = Math.max(state.requests + 1, report.requests);
-    const model = options.backupModel;
-    clearFailure(state, model, original);
-    const jobKey = `${mark.key}/${report.provider}`;
-    const current = groupSummaries.get(jobKey);
-    if (current) {
-      if (current.model === model && matchesSummary(original, current.source)) return;
-      groupSummaries.delete(jobKey);
-      current.controller.abort();
-    }
-    if (!model || ctx.success === false || state.requests < options.fallbackAt - 1 || (state.failures || 0) >= 2) return;
-    const source = summaryPrefix(original, patch.items || original, ctx.protocol);
-    const job = { model, source, controller: new AbortController() };
-    groupSummaries.set(jobKey, job);
-    const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(180000)]);
-    const finish = (summary, error) => store.update(mark.key, latest => {
-      if (groupSummaries.get(jobKey) !== job) return;
-      groupSummaries.delete(jobKey);
-      if (latest.providers[report.provider] !== state) return;
-      if (error) {
-        recordFailure(state, error.message, source);
-        console.warn(`one hundred rounds 路由组摘要失败。${error.message}`);
-      } else acceptSummary(state, summary, original, ctx.protocol);
+  if (!options.enabled) return;
+  if (mark.directProvider) {
+    // The request already committed the count. A successful reply needs no I/O.
+    if (!options.backupModel || ctx.success !== false || !options.providers.includes(mark.directProvider)) return;
+    const patch = mark.patches[mark.directProvider];
+    return store.update(mark.key, window => {
+      const state = window.providers[mark.directProvider];
+      if (state?.upstreamSession === patch.session && state.requests === patch.requests) window.failed = true;
     });
-    summarize(request, ctx.protocol, state.compact, model, signal)
-      .then(summary => finish(summary), error => finish(undefined, error))
-      .catch(error => console.warn(`one hundred rounds 状态保存失败。${error.message}`));
+  }
+  const provider = reply?.usage?.[MARKER]?.provider;
+  if (!options.providers.includes(provider)) return;
+  if (!mark.patches[provider]) return;
+  await store.update(mark.key, window => {
+    for (const [id, patch] of Object.entries(mark.patches)) {
+      const current = window.providers[id];
+      const state = current?.upstreamSession === patch.session ? current : current?.proposed;
+      if (!state?.pending || state.upstreamSession !== patch.session) continue;
+      state.pending--;
+      if (id !== provider) {
+        if (state !== current && !state.pending) delete current.proposed;
+        continue;
+      }
+      window.providers[id] = state;
+      // Only the confirmed estimate enters durable counts. Reservations for
+      // other concurrent attempts may still be released by their own replies.
+      state.requests = Math.max(state.requests + 1, patch.confirmed);
+      if (mark.sequence <= state.lastSequence) continue;
+      state.lastSequence = mark.sequence;
+      if (ctx.success !== false) scheduleSummary(mark, state, id, request, ctx.protocol, options);
+    }
   });
 }

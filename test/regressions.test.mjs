@@ -179,26 +179,47 @@ test('native compaction reuses the saved summary and renews the upstream cache s
   assert.notEqual(route(nextWindow, ctx).request.prompt_cache_key, first.prompt_cache_key);
 });
 
-test('short hook budgets hold the request and reuse one background summary', async () => {
+test('a slow backup falls back locally within the same hook budget and its late reply is ignored', async () => {
   const ctx = { ...context('short-timeout'), options: { ...options, gatewayTimeoutMs: 100 } };
   summaryDelay = 150;
   const before = summaryCalls.length;
   const body = { model: 'selected/model', input: history(96) };
   const pending = await hooks.onRequest(structuredClone(body), ctx);
-  assert.equal(route(pending, ctx).rejected.status, 503);
+  const first = route(pending, ctx).request;
+  assert.ok(historyReplies(first, 'responses') < 95);
+  assert.match(JSON.stringify(first.input), /Earlier conversation records/);
   await delay(180);
   summaryDelay = 0;
   const retry = await hooks.onRequest(structuredClone(body), ctx);
-  assert.ok(route(retry, ctx).request.input.length <= 14);
+  const next = route(retry, ctx).request;
+  assert.deepEqual(next.input, first.input);
+  assert.equal(next.prompt_cache_key, first.prompt_cache_key);
   assert.equal(summaryCalls.length - before, 1);
   assert.equal(hookWaitMs({}), 750);
   assert.ok(hookWaitMs({ gatewayTimeoutMs: 100 }) < 100);
 });
 
-test('a missing or timed-out hook cannot forward a selected long history', () => {
-  const ctx = context('missing-hook');
-  const body = { model: 'selected/model', input: history(98) };
-  assert.equal(route(body, ctx).rejected.status, 503);
+test('when the asynchronous hook is unavailable, long histories still fold on selected attempts only', () => {
+  for (const protocol of ['responses', 'anthropic', 'chat']) {
+    const ctx = { ...context('missing-hook'), protocol };
+    const key = protocol === 'responses' ? 'input' : 'messages';
+    for (const model of ['selected/model', 'group/test']) {
+      const body = { model, [key]: history(98), stream: true };
+      const guarded = route(body, ctx).request;
+      assert.ok(guarded);
+      assert.equal(guarded.model, model);
+      assert.ok(historyReplies(guarded, protocol) < 95);
+      assert.match(JSON.stringify(guarded[key]), /Earlier conversation records/);
+      const session = protocol === 'anthropic' ? JSON.parse(guarded.metadata.user_id).session_id : guarded.prompt_cache_key;
+      assert.ok(session);
+      assert.deepEqual(route(body, ctx, 'untouched').request, body);
+      const short = { ...body, [key]: history(2) };
+      assert.deepEqual(route(short, ctx).request, short);
+      const native = { ...ctx, path: '/v1/responses/compact' };
+      assert.deepEqual(route(body, native).request, body);
+      assert.deepEqual(route(body, { ...ctx, options: { ...options, enabled: false } }).request, body);
+    }
+  }
 });
 
 test('group summaries use only history actually delivered to the selected member', async () => {

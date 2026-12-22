@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { digest } from '../lib/state.mjs';
@@ -24,7 +24,7 @@ async function deliver(hooks, body, ctx, id = 'chosen') {
   const reply = { usage: { total_tokens: 10, input_tokens: 8 } };
   guard.onResponse(reply, mw);
   await hooks.onResponse(reply, { ...ctx, request: marked, success: true });
-  return { attempt, count: reply.usage[MARKER]?.requests };
+  return { attempt, count: marked[MARKER].patches[id]?.requests };
 }
 
 function request(protocol, model, shared, branch) {
@@ -136,4 +136,96 @@ test('saved summaries keep their progress and acquire a persistent session when 
     assert.equal(sessionOf(attempt, ctx.protocol), upstream);
     assert.equal(count, 9);
   }
+});
+
+test('the first request after upgrading migrates an explicit Codex window and its count exactly once', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'round-guard-window-migration-'));
+  process.env.XDG_CONFIG_HOME = folder;
+  const data = join(folder, 'magpie', 'round-guard');
+  await mkdir(data, { recursive: true });
+  const ctx = { protocol: 'responses', session: 'migration', options, agent: 'codex' };
+  const body = request('responses', 'chosen/model', ctx.session, 'parent');
+  const oldKey = digest(['codex', 'responses', body.model, 'migration-parent', '', 'migration-parent:0', '', '', body.input]);
+  const chosen = { upstreamSession: 'prior-session', requests: 70 };
+  const file = join(data, 'state.json');
+  await writeFile(file, JSON.stringify({ windows: { [oldKey]: { providers: { chosen } } } }));
+  const hooks = await import('../counter.hooks.js?explicit-window-migration');
+  const first = await deliver(hooks, body, ctx);
+  assert.equal(first.count, 71);
+  assert.equal(first.attempt.prompt_cache_key, 'prior-session');
+  assert.deepEqual(Object.keys(JSON.parse(await readFile(file, 'utf8')).windows), [digest(windowIdentity(body, ctx))]);
+  const next = await deliver(hooks, { ...body, input: 'Next', previous_response_id: 'resp_71' }, ctx);
+  assert.equal(next.count, 72);
+});
+
+test('incremental Responses count by explicit window and keep the server continuation at rollover', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [] }));
+  const hooks = await import('../counter.hooks.js?incremental');
+  for (const model of ['chosen/model', 'group/work']) {
+    const ctx = { protocol: 'responses', session: 'incremental', options: { ...options, roundLimit: 3, fallbackAt: 5 } };
+    const body = request('responses', model, ctx.session, 'a');
+    const first = await deliver(hooks, body, ctx);
+    const session = first.attempt.prompt_cache_key;
+    for (let i = 1; i <= 4; i++) {
+      const input = 'Continue ' + i;
+      const delta = { ...body, input, previous_response_id: 'resp_' + i };
+      const { attempt, count } = await deliver(hooks, delta, ctx);
+      assert.equal(count, i < 4 ? i + 1 : 1);
+      assert.equal(attempt.prompt_cache_key === session, i < 4);
+      assert.equal(attempt.previous_response_id, delta.previous_response_id);
+      assert.equal(attempt.input, input);
+    }
+  }
+});
+
+test('a partially written counter entry cannot suppress the handoff fallback', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'round-guard-missing-'));
+  process.env.XDG_CONFIG_HOME = folder;
+  const data = join(folder, 'magpie', 'round-guard');
+  await mkdir(data, { recursive: true });
+  const ctx = { protocol: 'responses', session: 'missing-count', options };
+  const cases = ['chosen/model', 'group/work'].map(model => request(ctx.protocol, model, ctx.session, 'parent'));
+  const windows = {};
+  for (const body of cases) {
+    for (let i = 0; i < 96; i++) body.input.push({ role: 'assistant', content: String(i) }, { role: 'user', content: 'Next' });
+    windows[digest(windowIdentity(body, ctx))] = { providers: { chosen: { upstreamSession: 'old' } } };
+  }
+  await writeFile(join(data, 'state.json'), JSON.stringify({ windows }));
+  const hooks = await import('../counter.hooks.js?missing-count');
+  for (const body of cases) {
+    const { attempt, count } = await deliver(hooks, body, ctx);
+    assert.ok(count < 95);
+    assert.notEqual(attempt.prompt_cache_key, 'old');
+    assert.match(JSON.stringify(attempt.input), /Earlier conversation records/);
+  }
+});
+
+test('an unreadable counter file leaves the original intact while the task continues locally', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'round-guard-degraded-'));
+  process.env.XDG_CONFIG_HOME = folder;
+  const data = join(folder, 'magpie', 'round-guard');
+  await mkdir(data, { recursive: true });
+  const file = join(data, 'state.json');
+  const broken = '{"windows":{"private historical text';
+  await writeFile(file, broken);
+  const warnings = [];
+  t.mock.method(console, 'warn', (...args) => warnings.push(args.join(' ')));
+  t.mock.method(globalThis, 'fetch', () => assert.fail('No model calls during a state outage'));
+  const hooks = await import('../counter.hooks.js?degraded');
+  const ctx = { protocol: 'responses', options: { ...options, backupModel: 'other/model' } };
+  const body = request('responses', 'chosen/model', 'read-error', 'parent');
+  for (let i = 0; i < 96; i++) body.input.push({ role: 'assistant', content: String(i) }, { role: 'user', content: 'Next' });
+  const marked = await hooks.onRequest(body, ctx);
+  const mw = { ...ctx, state: {}, provider: { id: 'chosen' } };
+  const attempt = structuredClone(marked || body);
+  guard.onRequest(attempt, mw);
+  guard.onProvider(attempt, mw);
+  assert.match(JSON.stringify(attempt.input), /Earlier conversation records/);
+  assert.notEqual(attempt.prompt_cache_key, body.prompt_cache_key);
+  assert.equal(await readFile(file, 'utf8'), broken);
+  assert.ok(warnings.length);
+  assert.doesNotMatch(warnings.join(' '), /private historical text/);
+  await writeFile(file, '{"windows":{}}');
+  const short = request('responses', 'chosen/model', 'read-error', 'parent');
+  assert.equal((await deliver(hooks, short, ctx)).count, 1);
 });

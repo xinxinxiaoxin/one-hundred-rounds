@@ -14,16 +14,16 @@
     <fieldset id="fields" disabled>
       <section aria-labelledby="protection-title">
         <div class="heading">
-          <h1 id="protection-title"><img src="icon.png" width="22" height="22" alt="">保护设置</h1>
+          <h1 id="protection-title"><img src="icon.png" width="22" height="22" alt="">100 轮保护</h1>
           <button id="refresh-models" type="button" aria-label="刷新供应商和模型列表" disabled>刷新列表</button>
         </div>
         <div class="list">
           <div class="row protection">
             <div>
-              <strong id="switch-title">轮次保护</strong>
-              <p class="hint">在会话达到 100 次请求前压缩上下文。</p>
+              <strong id="switch-title">自动压缩</strong>
+              <p id="switch-hint" class="hint">主会话和子代理分别计数。</p>
             </div>
-            <div class="segments" role="radiogroup" aria-labelledby="switch-title">
+            <div class="segments" role="radiogroup" aria-labelledby="switch-title" aria-describedby="switch-hint">
               <label><input type="radio" name="protection" id="paused"><span>关闭</span></label>
               <label><input type="radio" name="protection" id="enabled"><span>开启</span></label>
             </div>
@@ -32,50 +32,53 @@
             <summary class="row">
               <span class="description">
                 <strong>保护的供应商</strong>
-                <span id="provider-selection" class="hint truncate">选择要保护的供应商</span>
+                <span id="provider-selection" class="hint truncate">正在读取已启用的供应商…</span>
               </span>
-              <span class="choice"><span id="provider-count" aria-live="polite">正在读取…</span></span>
+              <span class="choice"><span id="provider-count" aria-live="polite"></span></span>
             </summary>
-            <div class="tools">
-              <input id="provider-search" type="search" placeholder="搜索供应商名称或 ID" aria-label="搜索供应商" disabled>
-              <p class="hint">勾选后，该供应商当前和以后启用的对话模型都受保护。</p>
+            <div class="drawer">
+              <div class="tools">
+                <input id="provider-search" type="search" placeholder="搜索名称或 ID" aria-label="搜索供应商" hidden>
+                <p class="hint">勾选后，该供应商当前和以后启用的对话模型都受保护。</p>
+              </div>
+              <div id="providers" role="group" aria-label="已启用的供应商"></div>
+              <p id="provider-empty" class="empty hint" role="status" hidden></p>
             </div>
-            <div id="providers"></div>
-            <p id="provider-empty" class="empty hint" role="status" hidden></p>
           </details>
           <details id="model-picker">
             <summary class="row">
               <span class="description">
                 <strong id="model-title">备用摘要模型</strong>
-                <span id="model-help" class="hint" aria-live="polite">默认在本地整理旧记录，无需额外调用模型。</span>
+                <span id="model-help" class="hint" aria-live="polite">本地折叠无需额外调用模型。</span>
               </span>
               <span class="choice"><span id="model-selection" class="truncate">本地折叠</span></span>
             </summary>
-            <div class="tools model-controls">
+            <div class="drawer tools model-controls">
               <label>供应商<select id="model-provider" disabled></select></label>
               <label>对话模型<select id="backup-model" aria-describedby="model-help model-warning model-disclosure" disabled></select></label>
-              <input id="model-search" type="search" placeholder="搜索这家供应商的模型" aria-label="搜索这家供应商的模型" hidden>
+              <input id="model-search" type="search" placeholder="搜索模型名称或 ID" aria-label="搜索这家供应商的模型" hidden>
+              <p id="model-count" class="hint" role="status" hidden></p>
             </div>
           </details>
           <p id="model-warning" class="note" aria-live="polite" hidden></p>
-          <p id="model-disclosure" class="note hint" hidden>所选模型会收到待压缩的会话内容，可能产生费用。插件单独请求摘要时遇到 403，会改用本地折叠。</p>
+          <p id="model-disclosure" class="note hint" hidden>所选模型会收到待压缩的会话内容，可能产生费用。Chat 路由组仅在本地折叠，按整组估算轮次。</p>
         </div>
         <p id="catalog-error" role="alert" hidden></p>
-        <p class="caption">支持 Codex、Claude 和反重力。反重力使用 Chat 协议时，请直接选择「供应商 / 模型」。</p>
+        <p class="caption">支持 Codex、Claude 和反重力。混合路由组只保护勾选的供应商。</p>
       </section>
       <section aria-labelledby="compact-title">
         <h2 id="compact-title">压缩时机</h2>
-        <div class="list">
-          <div class="row">
-            <div><strong>原生压缩</strong><p class="hint">插件发出提示，由客户端决定是否压缩。</p></div>
-            <span class="value">第 95 轮</span>
+        <div class="list timeline">
+          <div class="step">
+            <span class="value" id="round-limit">第 95 轮</span>
+            <div><strong>提示客户端压缩</strong><p class="hint">由客户端决定是否执行原生压缩。</p></div>
           </div>
-          <div class="row">
-            <div><strong>压缩兜底</strong><p class="hint">若客户端仍发送长历史，默认把早期工具记录整理成文本，保留近期的调用和结果。选了备用模型时优先请求摘要。</p></div>
-            <span class="value">第 97 轮</span>
+          <div class="step">
+            <span class="value" id="fallback-at">第 97 轮</span>
+            <div><strong id="fallback-title">本地折叠</strong><p class="hint" id="fallback-help">如果客户端仍发送长历史，把早期记录整理成文本，保留近期工具调用和结果。</p></div>
           </div>
         </div>
-        <p class="caption">按会话估算轮次，工具调用后的请求也计入。压缩后从保留的历史继续计数。</p>
+        <p class="caption">工具执行后的续接请求也算一轮。压缩后，从保留的历史继续计数。</p>
       </section>
       <footer>
         <p id="status" role="status" aria-live="polite"></p>

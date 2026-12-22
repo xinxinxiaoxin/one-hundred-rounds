@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, writeFile, readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, readFile, readdir } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,12 +12,21 @@ import { setTimeout as delay } from 'node:timers/promises';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const pluginRoot = process.env.ROUND_GUARD_PLUGIN || root;
 const magpie = process.env.ROUND_GUARD_MAGPIE || path.join(process.env.LOCALAPPDATA, 'Programs/magpie/magpie.exe');
-const bun = process.env.ROUND_GUARD_BUN || path.join(process.env.USERPROFILE, '.cache/magpie/bun/1.4.5/magpie-bun.exe');
+async function installedBun() {
+  const folder = path.join(process.env.USERPROFILE, '.cache/magpie/bun');
+  const versions = (await readdir(folder)).filter(name => /^\d+\.\d+\.\d+$/.test(name));
+  for (const version of versions.sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))) {
+    const files = await readdir(path.join(folder, version));
+    if (files.includes('magpie-bun.exe')) return path.join(folder, version, 'magpie-bun.exe');
+  }
+  throw new Error('Set ROUND_GUARD_BUN to the Magpie Bun executable.');
+}
+const bun = process.env.ROUND_GUARD_BUN || await installedBun();
 const captures = [];
 const sessionCounts = new Map();
 let rejectedAtLimit = 0;
 let summaryFailureStatus = 0;
-let summaryDelay = 0;
+let waitForSummary;
 let clientHandler;
 
 function sendResponse(res, body, text, stream) {
@@ -51,7 +60,7 @@ const upstream = http.createServer(async (req, res) => {
     captures.push({ body, path: req.url, headers: req.headers });
     assert.equal(body._magpie_round_guard, undefined, '插件内部标记不得发给供应商');
     const summary = body.instructions?.includes('Summarize this coding conversation');
-    if (summary && summaryDelay) await delay(summaryDelay);
+    if (summary && waitForSummary) await waitForSummary();
     let session = body.prompt_cache_key;
     if (body.metadata?.user_id) {
       try { session = JSON.parse(body.metadata.user_id).session_id; } catch {}
@@ -136,6 +145,14 @@ let gateway;
 let log = '';
 const base = `http://127.0.0.1:${port}`;
 
+async function waitUntil(check, message) {
+  const deadline = Date.now() + 3000;
+  while (!(await check())) {
+    assert.ok(Date.now() < deadline, message);
+    await delay(10);
+  }
+}
+
 async function ask(protocol, model, items, session, stream = false) {
   const body = protocol === 'chat'
     ? { model, messages: items, stream, max_tokens: 1024, prompt_cache_key: session }
@@ -160,11 +177,21 @@ async function ask(protocol, model, items, session, stream = false) {
 try {
   for (const dir of [config, testHome, env.LOCALAPPDATA, env.APPDATA]) await mkdir(dir, { recursive: true });
   await json(path.join(config, 'settings.json'), { sessionReads: { asked: true, all: false, agents: {} } });
-  await json(path.join(config, 'providers.json'), { groups: [{ id: 'protected', name: 'Protected group', members: ['selected/model'], routing: 'order', context: 200000 }], providers: ['selected', 'untouched', 'backup', 'chatselected'].map(id => ({
-    id, name: id, key: 'fixture-only', responses: `http://127.0.0.1:${upstreamPort}/v1`, anthropic: `http://127.0.0.1:${upstreamPort}/v1`,
-    models: ['model'], contexts: { model: 200000 }, passErrors: true,
-    ...(id === 'chatselected' ? { chat: `http://127.0.0.1:${upstreamPort}/v1`, baseAPI: 'chat' } : {}),
-  })) });
+  const groups = [
+    { id: 'protected', name: 'Protected group', members: ['selected/model'], routing: 'order', context: 200000 },
+    { id: 'mixed', name: 'Mixed group', members: ['selected/model', 'untouched/model'], routing: 'rotate', affinity: 'off', context: 200000 },
+    { id: 'mixedchat', name: 'Mixed Chat group', members: ['chatselected/model', 'chatuntouched/model'], routing: 'rotate', affinity: 'off', context: 200000 },
+  ];
+  const providers = ['selected', 'untouched', 'backup', 'chatselected', 'chatuntouched'].map(id => {
+    const prefix = id.endsWith('untouched') ? '/untouched' : '';
+    const url = `http://127.0.0.1:${upstreamPort}${prefix}/v1`;
+    return {
+      id, name: id, key: 'fixture-only', responses: url, anthropic: url,
+      models: ['model'], contexts: { model: 200000 }, passErrors: true,
+      ...(id.startsWith('chat') ? { chat: url, baseAPI: 'chat' } : {}),
+    };
+  });
+  await json(path.join(config, 'providers.json'), { groups, providers });
   assert.ok((await cli('data')).includes(config), '独立配置目录未生效');
   const pluginSettings = { plugins: [{ spec: pluginRoot, options: {
     enabled: true, providers: ['selected', 'chatselected'], roundLimit: 95, fallbackAt: 97, backupModel: 'backup/model',
@@ -179,6 +206,30 @@ try {
   }
   const models = await (await fetch(`${base}/v1/models`)).json();
   assert.equal(models.data.find(row => row.id === 'selected/model')?.context_window, 200000, JSON.stringify(models));
+  // Test degraded mode before Bun has cached a valid counter file.
+  const stateFile = path.join(config, 'round-guard/state.json');
+  await mkdir(path.dirname(stateFile), { recursive: true });
+  await writeFile(stateFile, '{"windows":');
+  const inherited = [{ role: 'user', content: 'Resume this long task.' }];
+  for (let i = 0; i < 96; i++) inherited.push({ role: 'assistant', content: `Step ${i}` }, { role: 'user', content: 'Continue.' });
+  for (const protocol of ['responses', 'anthropic', 'chat']) {
+    const before = captures.length;
+    for (let i = 0; i < 2; i++) {
+      const result = await ask(protocol, 'group/mixed', inherited, 'degraded-' + protocol, true);
+      assert.equal(result.status, 200);
+    }
+    const attempts = captures.slice(before);
+    assert.equal(attempts.length, 2);
+    const chosen = attempts.find(row => !row.path.startsWith('/untouched')).body;
+    const untouched = attempts.find(row => row.path.startsWith('/untouched')).body;
+    assert.match(JSON.stringify(chosen), /Earlier conversation records/);
+    assert.doesNotMatch(JSON.stringify(untouched), /Earlier conversation records/);
+    const session = protocol === 'anthropic' ? JSON.parse(chosen.metadata.user_id).session_id : chosen.prompt_cache_key;
+    assert.ok(session && session !== 'degraded-' + protocol);
+  }
+  assert.equal(await readFile(stateFile, 'utf8'), '{"windows":');
+  await json(stateFile, { windows: {} });
+  console.log('PASS 状态文件损坏时，三种协议仍按组选中成员本地折叠');
   // Exercise the limiter through a provider outside the plugin selection.
   for (let count = 1; count <= 101; count++) {
     const plain = await ask('responses', 'untouched/model', [{ role: 'user', content: 'control' }], 'limit-control');
@@ -247,42 +298,67 @@ try {
   assert.ok(captures.at(-1).body.input.length < 20, '原生压缩恢复了完整旧历史');
   assert.ok(JSON.stringify(captures.at(-1).body.input).includes('SUMMARY_OK'));
   console.log('PASS 原生压缩复用插件摘要');
-  const state = JSON.parse(await readFile(path.join(config, 'round-guard/state.json'), 'utf8'));
+  const state = JSON.parse(await readFile(stateFile, 'utf8'));
   assert.ok(Object.values(state.windows).some(window => window.providers.selected?.compact));
   const usage = (await readFile(path.join(config, 'usage.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
   assert.ok(usage.every(row => (row.in || 0) <= 100), '喜鹊账单记录含控制用量');
   console.log('PASS 摘要持久化、喜鹊用量保留真实值');
   const oldHistory = [{ role: 'user', content: 'group task' }];
   for (let index = 0; index < 90; index++) oldHistory.push({ role: 'assistant', content: `completed ${index}` }, { role: 'user', content: `continue ${index}` });
-  for (let index = 0; index < 10; index++) {
-    const result = await ask('responses', 'group/protected', oldHistory, 'group-window');
-    assert.equal(result.status, 200, JSON.stringify(result));
+  for (const pending of [false, true]) {
+    const session = pending ? 'group-pending' : 'group-ready';
+    const before = captures.length;
+    const gate = Promise.withResolvers();
+    if (pending) waitForSummary = () => gate.promise;
+    for (let round = 91; round <= 100; round++) {
+      const result = await ask('responses', 'group/protected', oldHistory, session);
+      assert.equal(result.status, 200, JSON.stringify(result));
+      if (round === 96) {
+        // Control when the next turn arrives relative to the asynchronous summary.
+        await waitUntil(() => captures.slice(before).some(row => row.body.instructions?.includes('Summarize this coding conversation')), '路由组备用摘要未启动');
+        if (!pending) await waitUntil(async () => {
+          const { windows } = JSON.parse(await readFile(stateFile, 'utf8'));
+          return Object.entries(windows).some(([key, window]) => !state.windows[key] && window.providers.selected?.compact?.text?.includes('SUMMARY_OK'));
+        }, '路由组备用摘要未保存');
+      }
+      if (round >= 97) {
+        const expected = pending ? 'Earlier conversation records' : 'SUMMARY_OK';
+        assert.ok(JSON.stringify(captures.at(-1).body.input).includes(expected), session);
+      }
+    }
+    waitForSummary = undefined;
+    gate.resolve();
   }
-  assert.ok(JSON.stringify(captures.at(-1).body).includes('SUMMARY_OK'), '路由组没有按已选实际供应商应用摘要');
-  console.log('PASS 路由组按实际供应商保护');
+  console.log('PASS 路由组按实际供应商应用已就绪的摘要，摘要未就绪时立即本地折叠');
   const longHistory = [...oldHistory];
   for (let index = 0; index < 8; index++) longHistory.push({ role: 'assistant', content: `extra ${index}` }, { role: 'user', content: `next ${index}` });
   if (process.env.ROUND_GUARD_SLOW === '1') {
-    summaryDelay = Number(process.env.ROUND_GUARD_HOOK_BUDGET || 30000) < 3000 ? 1500 : 27000;
+    waitForSummary = () => delay(Number(process.env.ROUND_GUARD_HOOK_BUDGET || 30000) < 3000 ? 1500 : 27000);
     const before = captures.length;
     const pending = await ask('responses', 'selected/model', longHistory, 'slow-summary');
-    assert.equal(pending.status, 503, JSON.stringify(pending));
-    await delay(Math.max(100, summaryDelay - 700));
+    assert.equal(pending.status, 200, JSON.stringify(pending));
+    const local = captures.at(-1).body;
+    assert.ok(JSON.stringify(local.input).includes('Earlier conversation records'));
     const resumed = await ask('responses', 'selected/model', longHistory, 'slow-summary');
     assert.equal(resumed.status, 200, JSON.stringify(resumed));
     assert.equal(captures.slice(before).filter(row => row.body.instructions?.includes('Summarize this coding conversation')).length, 1);
-    assert.ok(JSON.stringify(captures.at(-1).body).includes('SUMMARY_OK'));
-    summaryDelay = 0;
-    console.log('PASS 慢摘要跨钩子预算继续、普通请求暂停、重试复用同一次摘要');
+    assert.equal(captures.at(-1).body.prompt_cache_key, local.prompt_cache_key);
+    assert.deepEqual(captures.at(-1).body.input, local.input);
+    waitForSummary = undefined;
+    console.log('PASS 慢摘要在本次请求中转为本地折叠，后续沿用同一个窗口');
   }
   summaryFailureStatus = 400;
   const beforeFailure = captures.length;
   const firstFailure = await ask('responses', 'selected/model', longHistory, 'summary-failure');
   const secondFailure = await ask('responses', 'selected/model', longHistory, 'summary-failure');
-  assert.equal(firstFailure.status, 503);
-  assert.equal(secondFailure.status, 400);
-  assert.equal(captures.slice(beforeFailure).filter(row => !row.body.instructions?.includes('Summarize this coding conversation')).length, 0);
-  console.log('PASS 摘要失败有界重试、暂停转发原始旧历史');
+  assert.equal(firstFailure.status, 200);
+  assert.equal(secondFailure.status, 200);
+  const recovery = captures.slice(beforeFailure);
+  assert.equal(recovery.filter(row => row.body.instructions?.includes('Summarize this coding conversation')).length, 1);
+  assert.equal(recovery.length, 3);
+  assert.ok(recovery.slice(1).every(row => JSON.stringify(row.body.input).includes('Earlier conversation records')));
+  assert.equal(recovery[1].body.prompt_cache_key, recovery[2].body.prompt_cache_key);
+  console.log('PASS 备用摘要失败时当次本地折叠，同窗口继续时没有重试摘要');
   summaryFailureStatus = 403;
   const denied = await ask('responses', 'selected/model', longHistory, 'backup-denied', true);
   assert.equal(denied.status, 200, JSON.stringify(denied));
@@ -315,6 +391,8 @@ try {
     console.log(`PASS ${protocol} 本地折叠无额外模型请求，模拟上游 UA ${beforeUA} → ${afterUA}`);
   }
   summaryFailureStatus = 0;
+  const { runMixed } = await import('./mixed-host.mjs');
+  await runMixed({ ask, captures });
   if (process.env.ROUND_GUARD_CODEX === '1') {
     const { runCodex } = await import('./codex-client.mjs');
     await runCodex({ directory, base, env, setHandler: handler => { clientHandler = handler; } });

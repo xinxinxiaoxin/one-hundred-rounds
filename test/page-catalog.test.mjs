@@ -95,28 +95,62 @@ test('opening uses the first current index and skips missing, expired or mismatc
   const id = '4'.repeat(32);
   const now = 100000;
   const current = { id, updatedAt: now - 50, startedAt: now - 60, providers: [], revision: 'v1' };
-  async function load(observed, confirm = false) {
+  async function load(observed, confirm = false, saving = false) {
     let clock = now;
     const context = {
-      id, confirm, Date: { now: () => clock },
+      id, confirm, saving, Date: { now: () => clock },
       setTimeout: (callback, ms) => { clock += ms; callback(); },
       read: async () => {
         assert.ok(observed.length, 'unnecessary catalog request');
         return observed.shift();
       },
     };
-    const actual = await runInNewContext(`${source}\ncatalogId = id; readCatalog = read; requestCatalog(confirm);`, context);
+    const actual = await runInNewContext(`${source}\ncatalogId = id; readCatalog = read; requestCatalog(confirm, saving);`, context);
     assert.equal(observed.length, 0);
     return actual;
   }
   assert.equal(await load([current]), current);
-  const fresh = { ...current, updatedAt: now + 80, startedAt: now + 80 };
+  const fresh = { ...current, updatedAt: now + 40, startedAt: now + 40 };
+  const watched = { ...current, watching: true };
+  assert.equal(await load([watched], true, true), watched);
+  assert.equal(await load([current, fresh], true, true), fresh);
+  assert.equal(await load([{ ...watched, updatedAt: now - 4000, startedAt: now - 4100 }, fresh], true, true), fresh);
   assert.equal(await load([{ ...current, watching: true }, fresh], true), fresh);
   assert.equal(await load([undefined, { ...current, id: 'x' }, { ...current, updatedAt: 1 },
     { id, updatedAt: now - 5, error: 'gateway offline' }, fresh]), fresh);
   const inFlight = { ...current, updatedAt: now };
   assert.equal(await load([inFlight, fresh], true), fresh);
   await assert.rejects(load([current, { ...fresh, error: 'offline' }], true), /offline/);
+});
+
+test('a reopened settings frame retries only the bridge write limit and merges the latest options', async () => {
+  const source = await readFile(new URL('../ui/catalog.js', import.meta.url), 'utf8');
+  const delays = [];
+  let reads = 0;
+  const checks = [];
+  let writes = 0;
+  const bridge = {
+    get: async () => ({ enabled: false, other: ++reads }),
+    async set(options) {
+      if (++writes === 1) throw new Error('a page sets its options once a second at most');
+      if (writes > 2) throw new Error('offline');
+      return options;
+    },
+  };
+  const update = runInNewContext(source + '\nupdateOptions', {
+    magpie: { options: bridge },
+    setTimeout: (callback, ms) => { delays.push(ms); callback(); },
+  });
+  const saved = await update(async options => {
+    checks.push(options.other);
+    return { ...options, enabled: true };
+  });
+  assert.equal(saved.enabled, true);
+  assert.equal(saved.other, 2);
+  assert.deepEqual(checks, [1, 2]);
+  assert.deepEqual(delays, [1050]);
+  await assert.rejects(update(options => options), /offline/);
+  assert.equal(writes, 3);
 });
 
 test('the model picker reads only one provider at a time and rejects a reused slot from a changed directory', async () => {

@@ -110,7 +110,7 @@ test('Codex and Claude continuation history identifies the next window', () => {
 });
 
 test('native summaries patch the selected provider and explicit backup only', () => {
-  const patch = { items: [user('private saved summary')], session: 'new-window' };
+  const patch = { compact: { cut: 1, text: 'private saved summary' }, session: 'new-window' };
   const native = { ...mark, native: true, directProvider: 'selected', backupModel: 'backup/model', patches: { selected: patch } };
   const ctx = { protocol: 'responses', state: {} };
   const input = [user('client history'), user(CODEX_COMPACT)];
@@ -120,7 +120,7 @@ test('native summaries patch the selected provider and explicit backup only', ()
   for (const id of ['backup', 'untouched', 'selected']) {
     const attempt = structuredClone(routed);
     guard.onProvider(attempt, { ...ctx, provider: { id, model: 'model' } });
-    assert.deepEqual(attempt.input, id === 'untouched' ? input : patch.items);
+    assert.deepEqual(attempt.input, id === 'untouched' ? input : [user('[会话摘要]\nprivate saved summary'), user(CODEX_COMPACT)]);
     assert.equal(attempt.prompt_cache_key, id === 'untouched' ? undefined : patch.session);
   }
 });

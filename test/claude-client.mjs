@@ -1,10 +1,19 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { compacting } from '../lib/policy.js';
+
+async function desktopExecutable() {
+  const root = path.join(process.env.LOCALAPPDATA, 'Claude-3p/claude-code');
+  const files = await readdir(root, { recursive: true });
+  const candidates = files.filter(file => /^\d+\.\d+\.\d+[\\/][^\\/]+[\\/]claude\.exe$/i.test(file));
+  candidates.sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+  assert.ok(candidates.length, '未找到 Claude Desktop 内置执行器，请设置 ROUND_GUARD_CLAUDE_BIN');
+  return path.join(root, candidates[0]);
+}
 
 function reply(res, body, content) {
   const message = { id: `msg_${randomUUID()}`, type: 'message', role: 'assistant', model: body.model, content, stop_reason: content.some(part => part.type === 'tool_use') ? 'tool_use' : 'end_turn', usage: { input_tokens: 100, output_tokens: 5 } };
@@ -80,7 +89,7 @@ export async function runClaude({ directory, base, env, setHandler }) {
       return true;
     } catch (error) { failure = error; res.writeHead(500); res.end(error.message); return true; }
   });
-  const executable = process.env.ROUND_GUARD_CLAUDE_BIN || path.join(process.env.LOCALAPPDATA, 'Claude-3p/claude-code/2.1.335/b4d854cb6e07/claude.exe');
+  const executable = process.env.ROUND_GUARD_CLAUDE_BIN || await desktopExecutable();
   const child = spawn(executable, ['-p', '--verbose', '--output-format', 'stream-json', '--model', 'selected/model', '--agents', agentsFile, '--allowedTools', 'Agent', 'Read', '--setting-sources', '', '--strict-mcp-config', '--autocompact', '190000', 'Delegate the fixture verification to guard-worker, then report its result.'], {
     cwd: work, env: {
       ...env, PATH: process.env.PATH, CLAUDE_CONFIG_DIR: clientHome,

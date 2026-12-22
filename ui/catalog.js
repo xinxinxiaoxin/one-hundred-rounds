@@ -4,11 +4,22 @@ let optionWrites = Promise.resolve();
 
 function updateOptions(merge) {
   const write = optionWrites.then(async () => {
-    await catalogDelay(Math.max(0, lastOptionWrite + 1050 - Date.now()));
-    const current = await magpie.options.get();
-    const updated = await magpie.options.set(merge(current));
-    lastOptionWrite = Date.now();
-    return updated;
+    const remaining = lastOptionWrite + 1050 - Date.now();
+    if (remaining > 0) await catalogDelay(remaining);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const current = await magpie.options.get();
+      const next = await merge(current);
+      if (!next) return;
+      try {
+        const updated = await magpie.options.set(next);
+        lastOptionWrite = Date.now();
+        return updated;
+      } catch (error) {
+        // Magpie's per-plugin write limit survives closing and reopening the frame.
+        if (attempt || !error.message?.includes('a page sets its options once a second at most')) throw error;
+        await catalogDelay(1050);
+      }
+    }
   });
   optionWrites = write.catch(() => {});
   return write;
@@ -36,28 +47,30 @@ let catalogId;
 async function initializeCatalog(saved) {
   if (validCatalogId(saved.catalogId)) {
     catalogId = saved.catalogId;
-    return false;
+    return;
   }
   const id = [...crypto.getRandomValues(new Uint8Array(16))].map(byte => byte.toString(16).padStart(2, '0')).join('');
-  await updateOptions(options => ({ ...options, catalogId: validCatalogId(options.catalogId) ? options.catalogId : id }));
-  location.reload();
-  return true;
+  const options = await updateOptions(current => ({ ...current, catalogId: validCatalogId(current.catalogId) ? current.catalogId : id }));
+  catalogId = options.catalogId;
 }
 
-async function requestCatalog(confirmCurrent = false) {
+async function requestCatalog(confirmCurrent = false, saving = false) {
   const requestedAt = Date.now();
-  const deadline = requestedAt + 30000;
-  let delay = 80;
+  const deadline = requestedAt + 8000;
+  let delay = 40;
   let problem;
   do {
     const catalog = await readCatalog(catalogId);
     const age = Date.now() - catalog?.updatedAt;
     if (catalog?.id === catalogId && age >= 0 && age <= 15000) {
       const verified = catalog.startedAt >= requestedAt && catalog.startedAt <= catalog.updatedAt;
+      // Re-read the file on save. The watcher removes it on configuration
+      // changes. If the watcher is down, wait for a post-click gateway check.
+      const watched = saving && catalog.watching && age <= 2200;
       if (catalog.error) {
         problem = catalog.error;
         if (verified) throw new Error(problem);
-      } else if (catalog.revision && Array.isArray(catalog.providers) && (!confirmCurrent || verified)) {
+      } else if (catalog.revision && Array.isArray(catalog.providers) && (!confirmCurrent || verified || watched)) {
         return catalog;
       }
     }
