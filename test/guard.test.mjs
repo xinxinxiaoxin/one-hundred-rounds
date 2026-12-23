@@ -60,6 +60,21 @@ test('供应商切换按实际去向生效，并保留真实 input/output', () =
 
 test('只将明确的会话100次错误转换为上下文错误', () => {
   assert.equal(isRoundLimit({ message: 'This session has reached the limit of 100 requests. Please compact.' }), true);
+  assert.equal(isRoundLimit('当前会话模型已回复100轮，请压缩后继续'), true);
+  assert.equal(isRoundLimit('对话100次上限，请先压缩。'), true);
+  assert.equal(isRoundLimit('当前会话最多可发送 100 次请求'), true);
+  assert.equal(isRoundLimit('当前会话已达到 1100 次限制'), false);
+  assert.equal(isRoundLimit('本次会话上限为每分钟100次'), false);
+  assert.equal(isRoundLimit('This conversation has a limit of 100 requests per 60 seconds.'), false);
+  assert.equal(isRoundLimit('Your session has exceeded its limit of 100 requests in 60 seconds.'), false);
+  assert.equal(isRoundLimit('This session has a limit of 100 requests/minute.'), false);
+  assert.equal(isRoundLimit('This session has reached the limit of 100 requests per-minute.'), false);
+  assert.equal(isRoundLimit('This session has reached the limit of 100 requests within a 60-second window.'), false);
+  for (const interval of ['every minute', 'in the past minute', 'in one minute']) {
+    assert.equal(isRoundLimit('This session has reached the limit of 100 requests ' + interval), false);
+  }
+  assert.equal(isRoundLimit('当前会话一分钟内最多 100 次请求'), false);
+  assert.equal(isRoundLimit('当前会话限制 100 次/分钟'), false);
   assert.equal(isRoundLimit({ message: '429 too many requests, 100 requests per minute' }), false);
   assert.equal(isRoundLimit({ message: '余额不足' }), false);
   const ctx = { state: { active: true }, protocol: 'anthropic', status: 400 };
@@ -69,6 +84,34 @@ test('只将明确的会话100次错误转换为上下文错误', () => {
   const codex = { error: { code: 'session_limit', message: 'This session has reached the limit of 100 requests' } };
   middleware.onResponse(codex, { ...ctx, protocol: 'responses' });
   assert.equal(codex.error.code, 'session_limit');
+});
+
+test('第95轮只在成功的最终流事件上补发原生提示', () => {
+  const state = { active: true, guard: { requests: 95, roundLimit: 95, context: 200000 } };
+  const ctx = { state, protocol: 'responses', status: 200 };
+  const completed = { type: 'response.completed', response: { status: 'completed' } };
+  middleware.onEvent(completed, ctx);
+  assert.deepEqual(completed.response.usage, { input_tokens: 0, output_tokens: 0, total_tokens: 200001 });
+  const failed = { type: 'response.failed', response: { status: 'failed', error: { message: 'canceled' } } };
+  middleware.onEvent(failed, ctx);
+  assert.equal(failed.response.usage, undefined);
+  const anthropic = { ...ctx, protocol: 'anthropic', state: { active: true, guard: { requests: 95, roundLimit: 95, context: 200000 } } };
+  const start = { type: 'message_start', message: { usage: { input_tokens: 100 } } };
+  middleware.onEvent(start, anthropic);
+  assert.equal(start.message.usage.input_tokens, 100);
+  const error = { type: 'error', error: { message: 'stream interrupted' } };
+  middleware.onEvent(error, anthropic);
+  assert.equal(start.message.usage.input_tokens, 100);
+  const delta = { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } };
+  middleware.onEvent(delta, anthropic);
+  assert.equal(delta.usage.input_tokens, 200001);
+  for (const finish_reason of ['length', 'content_filter']) {
+    const chat = { state: { active: true, guard: { requests: 95, roundLimit: 95, context: 200000 } }, protocol: 'chat' };
+    const final = { choices: [{ finish_reason }] };
+    middleware.onEvent(final, chat);
+    assert.equal(final.usage.prompt_tokens, 200001);
+    assert.equal(final.usage.total_tokens, 200001);
+  }
 });
 
 test('相同会话串行保存，重载后计数仍在', async () => {

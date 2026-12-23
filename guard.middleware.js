@@ -112,12 +112,19 @@ export function onProvider(body, ctx) {
   return changed ? body : undefined;
 }
 
-function signal(usage, ctx) {
+function signal(message, ctx) {
   const mark = ctx.state.guard;
-  if (!ctx.state.active || !usage) return;
+  if (!ctx.state.active || !message) return;
   const patch = ctx.state.patch;
   const requests = patch?.requests || mark.requests;
-  if (mark.sequence && !(ctx.protocol === 'anthropic' && ctx.stream)) {
+  if (requests >= mark.roundLimit && !message.usage) {
+    message.usage = ctx.protocol === 'chat'
+      ? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
+      : { input_tokens: 0, output_tokens: 0 };
+  }
+  const usage = message.usage;
+  if (!usage) return;
+  if (mark.sequence && ctx.protocol !== 'chat' && !(ctx.protocol === 'anthropic' && ctx.stream)) {
     usage[MARKER] = { provider: ctx.state.provider.id };
   }
   if (requests < mark.roundLimit) return;
@@ -140,22 +147,33 @@ function translateError(error, ctx) {
 
 export function onEvent(event, ctx) {
   if (!ctx.state.active) return;
-  if (ctx.protocol === 'chat' && event.usage) { signal(event.usage, ctx); return event; }
+  if (ctx.protocol === 'chat' && !event.error) {
+    // Some Chat providers ignore include_usage and end with the final choice.
+    const finished = Array.isArray(event.choices) && event.choices.some(choice => typeof choice.finish_reason === 'string' && choice.finish_reason.length > 0);
+    if (finished) ctx.state.chatFinished = true;
+    const finalUsage = event.usage && (!Array.isArray(event.choices) || event.choices.length === 0);
+    if (finished || finalUsage || (ctx.state.chatFinished && event.usage)) {
+      signal(event, ctx);
+      return event;
+    }
+  }
   if (event.type === 'response.completed' && event.response && !event.response.error &&
       (!event.response.status || event.response.status === 'completed')) {
-    signal(event.response.usage, ctx);
+    signal(event.response, ctx);
     return event;
   }
-  if (event.type === 'message_start') { signal(event.message?.usage, ctx); return event; }
-  if (event.type === 'message_delta') { signal(event.usage, ctx); return event; }
+  if (ctx.protocol === 'anthropic' && event.type === 'message_delta' && event.delta?.stop_reason) {
+    signal(event, ctx);
+    return event;
+  }
   const error = event.error || event.response?.error;
   if (error && translateError(error, ctx)) return event;
 }
 
 export function onResponse(response, ctx) {
   if (!ctx.state.active) return;
-  if (ctx.status >= 200 && ctx.status < 300 && !response.error) {
-    signal(response.usage, ctx);
+  if (ctx.status >= 200 && ctx.status < 300 && !response.error && (!response.status || response.status === 'completed')) {
+    signal(response, ctx);
     return response;
   }
   if (response.error && translateError(response.error, ctx)) return response;

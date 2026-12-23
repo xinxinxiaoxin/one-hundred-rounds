@@ -45,7 +45,7 @@ test('Chat protection follows selection and counts parallel tools once', () => {
 });
 
 test('Chat summary retains system instructions and complete tool exchanges', async () => {
-  const messages = history(96);
+  const messages = history(99);
   messages.push({ role: 'user', content: 'Continue the task.' });
   const cut = prefixCut(messages);
   assert.equal(messages[cut].role, 'assistant');

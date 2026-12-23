@@ -34,13 +34,13 @@ class Element {
 
 class Fragment extends Element {}
 
-async function settings(backupModel = 'saved/model', unavailableProvider) {
+async function settings(backupModel = 'saved/model', unavailableProvider, savedOptions = {}) {
   const controls = new Map();
   const element = id => {
     if (!controls.has(id)) controls.set(id, new Element());
     return controls.get(id);
   };
-  let options = { enabled: true, providers: ['existing'], backupModel };
+  let options = { enabled: true, providers: ['existing'], backupModel, ...savedOptions };
   let writes = 0;
   let concurrentWrite;
   const bridge = {
@@ -132,6 +132,22 @@ async function settings(backupModel = 'saved/model', unavailableProvider) {
     get status() { return element('#status').textContent; },
   };
 }
+
+test('old fallback settings show round 100 immediately and migrate on the next save', async () => {
+  const page = await settings('', undefined, { roundLimit: 90, fallbackAt: 97 });
+  assert.equal(page.element('#round-limit').textContent, '第 90 轮');
+  assert.equal(page.element('#fallback-at').textContent, '第 100 轮');
+  assert.match(page.element('#fallback-title').textContent, /本地折叠/);
+  assert.equal(page.writes, 0);
+  await page.openModels();
+  await page.browse('new');
+  await page.chooseModel('new/model');
+  assert.match(page.element('#fallback-title').textContent, /备用摘要/);
+  await page.save();
+  assert.equal(page.options.fallbackAt, 100);
+  assert.equal(page.options.roundLimit, 90);
+  assert.equal(page.options.backupModel, 'new/model');
+});
 
 test('the model picker loads only the browsed provider and saves a fully qualified choice', async () => {
   const page = await settings('');

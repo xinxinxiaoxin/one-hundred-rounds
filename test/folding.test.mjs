@@ -71,6 +71,63 @@ test('older Responses records retain visible summaries, patch operations and hos
   assert.deepEqual(folded[2].content, [{ type: 'input_image', image_url: 'data:image/png;base64,QUJD' }]);
 });
 
+test('old tool inputs and results stay verbatim when the combined payload fits', () => {
+  const argumentsText = JSON.stringify({ patch: 'a'.repeat(4000) + 'preserve-this-line' + 'b'.repeat(3000) });
+  const output = 'first\n'.repeat(5000) + 'arbitrary middle value 318\n' + 'last\n'.repeat(5000);
+  const messages = [
+    { role: 'user', content: 'Fix the imported file.' },
+    { role: 'assistant', tool_calls: [{ id: 'patch', function: { name: 'apply', arguments: argumentsText } }] },
+    { role: 'tool', tool_call_id: 'patch', content: output }, ...history(99),
+  ];
+  const records = applySummary(messages, localFold(messages, 'chat'))[1].content;
+  assert.ok(records.includes(argumentsText));
+  assert.ok(records.includes(output));
+  assert.doesNotMatch(records, /omitted/);
+});
+
+test('oversized logs share space and preserve ordered evidence between the head and tail', () => {
+  const user = { role: 'user', content: 'Keep the current assignment. ' + 'u'.repeat(160000) };
+  const input = [user];
+  const noise = '📎'.repeat(1500);
+  for (let i = 0; i < 32; i++) {
+    const call_id = String(i);
+    const output = ['begin', 'ERROR test exit code 1', '子代理结论 待办重新运行', 'modified src/guard.js', '6 tests passed', 'end'].join(noise);
+    input.push({ type: 'function_call', call_id, name: 'run', arguments: '{}' },
+      { type: 'function_call_output', call_id, output });
+  }
+  input.push(...history(99));
+  const folded = applySummary(input, localFold(input, 'responses'));
+  assert.deepEqual(folded[0], user);
+  const records = folded[1].content;
+  assert.ok(records.length < 135000);
+  assert.ok(records.isWellFormed());
+  const results = records.split(/Tool result \d+: /).slice(1);
+  assert.equal(results.length, 32);
+  for (const result of results) {
+    assert.match(result.replaceAll('📎', ''), /begin.*omitted.*ERROR test exit code 1.*子代理结论 待办重新运行.*modified src\/guard.js.*6 tests passed.*end/s);
+    assert.equal(result.split('ERROR test exit code 1').length, 2);
+  }
+});
+
+test('large parallel batches retain a mid-log diagnostic amid generic error mentions', () => {
+  const input = [{ role: 'user', content: 'Check all packages.' }];
+  const diagnostic = 'ERROR src/a.js:17 missing export';
+  const noise = '0 errors. '.repeat(50);
+  for (let round = 0; round < 99; round++) {
+    const ids = Array.from({ length: 5 }, (_, i) => String(round * 5 + i));
+    for (const call_id of ids) input.push({ type: 'function_call', call_id, name: 'test', arguments: '{}' });
+    for (const call_id of ids) {
+      const output = noise + (call_id === '100' ? diagnostic : 'all good') + noise;
+      input.push({ type: 'function_call_output', call_id, output });
+    }
+  }
+  const records = applySummary(input, localFold(input, 'responses'))[1].content;
+  assert.equal(records.split(diagnostic).length, 2);
+  const payloads = records.split(/Tool result \d+: /).slice(1).map(block => block.split('\nTool ')[0]);
+  assert.equal(payloads.length, 470);
+  assert.ok(payloads.every(text => text.length < 330));
+});
+
 test('Claude keeps an active server execution and its client calls through the final result', () => {
   const messages = history(99);
   const start = messages.length;

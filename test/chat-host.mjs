@@ -34,20 +34,22 @@ export async function runChat({ ask, captures }) {
       lastSession = upstreamSession;
       windows.add(upstreamSession);
       assert.equal(result.body.usage.completion_tokens, 5);
-      if (count === 95 || count === 96) {
+      if (count >= 95 && count < 100) {
+        assert.equal(captures.length - before, 1, 'Chat started a backup summary before request 100');
+        assert.doesNotMatch(JSON.stringify(items), /Earlier conversation records|SUMMARY_OK/);
         assert.ok(result.body.usage.prompt_tokens > 200000, 'Missing Chat compaction signal');
         assert.equal(result.body.usage.total_tokens, result.body.usage.prompt_tokens + 5);
       }
-      if (count >= 97) {
+      if (count >= 100) {
         assert.ok(JSON.stringify(upstream.body).includes('SUMMARY_OK'), 'Chat fallback did not replace old history');
         assert.ok(items.length < 400, 'Chat tool history exceeded one protected window');
-        if (count === 97) assert.ok(items.length < 30, 'The first Chat fallback kept the full history');
+        if (count === 100) assert.ok(items.length < 30, 'The first Chat fallback kept the full history');
       }
       messages.push({ role: 'assistant', content: null, tool_calls: [0, 1].map(n => ({ id: `${session}-${count}-${n}`, type: 'function', function: { name: 'read_file', arguments: '{}' } })) });
       for (let n = 0; n < 2; n++) messages.push({ role: 'tool', tool_call_id: `${session}-${count}-${n}`, content: `read ${count}-${n}` });
     }
     assert.ok(windows.size >= 3, 'Chat did not compact through two windows');
-    console.log(`PASS Chat → ${provider === 'selected' ? 'Responses' : 'Chat'}: 95/96 usage signal, 97 fallback, 200 requests, paired tools`);
+    console.log(`PASS Chat → ${provider === 'selected' ? 'Responses' : 'Chat'}: 95–99 usage signals, 100 fallback, 200 requests, paired tools`);
     const untouched = await ask('chat', 'untouched/model', messages, `${session}-untouched`, true);
     assert.equal(untouched.status, 200);
     const plain = captures.at(-1).body;
@@ -57,7 +59,7 @@ export async function runChat({ ask, captures }) {
     if (untouched.body.usage) assert.equal(untouched.body.usage.prompt_tokens, 100);
   }
   const groupHistory = [{ role: 'user', content: 'Finish the group task.' }];
-  for (let i = 0; i < 96; i++) groupHistory.push({ role: 'assistant', content: `Step ${i}` }, { role: 'user', content: 'Continue.' });
+  for (let i = 0; i < 99; i++) groupHistory.push({ role: 'assistant', content: `Step ${i}` }, { role: 'user', content: 'Continue.' });
   const beforeGroup = captures.length;
   const group = await ask('chat', 'group/protected', groupHistory, 'chat-group', true);
   assert.equal(group.status, 200);

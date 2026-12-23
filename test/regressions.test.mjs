@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test, { after } from 'node:test';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MARKER, CODEX_COMPACT, compacting, historyReplies, windowIdentity, hookWaitMs } from '../lib/policy.js';
 import * as middleware from '../guard.middleware.js';
 import { modelContext, summaryPrefix, matchesSummary } from '../lib/compact.mjs';
+import { limitedProvider } from '../lib/limit.mjs';
 
 process.env.XDG_CONFIG_HOME = await mkdtemp(join(tmpdir(), 'one-hundred-regressions-'));
 const hooks = await import('../counter.hooks.js');
@@ -41,10 +42,85 @@ function route(body, ctx, provider = 'selected') {
   return { request, state };
 }
 
+test('canceled attempts 95 and 96 leave the original history and native signal available through 99', async () => {
+  const ctx = { ...context('cancel'), options: { ...options, fallbackAt: 97, backupModel: '' } };
+  const body = { model: 'selected/model', input: history(94) };
+  for (let turn = 95; turn <= 99; turn++) {
+    const marked = await hooks.onRequest(body, ctx);
+    const { request, state } = route(marked, ctx);
+    assert.equal(marked[MARKER].requests, turn);
+    assert.deepEqual(request.input, body.input);
+    if (turn < 97) {
+      await hooks.onResponse(null, { ...ctx, request: marked, success: false });
+    } else {
+      const reply = { usage: { total_tokens: 42 } };
+      middleware.onResponse(reply, { ...state, status: 200 });
+      assert.equal(reply.usage.total_tokens, 200001);
+    }
+  }
+  const native = { ...body, input: [...body.input, { role: 'user', content: CODEX_COMPACT }] };
+  assert.deepEqual(route(await hooks.onRequest(native, ctx), ctx).request.input, native.input);
+  const fallback = await hooks.onRequest(body, ctx);
+  assert.equal(fallback[MARKER].patches.selected.compact.trigger, 'round-100');
+});
+
+test('an early rejection affects only the matching member and window, even after a late callback', async () => {
+  const error = { message: '当前会话模型已回复100轮，请压缩后继续' };
+  for (const protocol of ['responses', 'anthropic', 'chat']) {
+    const ctx = { ...context('rejection'), protocol, options: { providers: ['selected', 'other'] } };
+    const key = protocol === 'responses' ? 'input' : 'messages';
+    const body = { model: 'group/work', [key]: history(20) };
+    const marked = await hooks.onRequest(body, ctx);
+    const failed = { error, usage: { [MARKER]: { provider: 'selected' } } };
+    await hooks.onResponse(failed, { ...ctx, request: marked, success: false });
+    const sibling = await hooks.onRequest(body, { ...ctx, session: 'sibling' });
+    assert.equal(sibling[MARKER].patches.selected.compact, undefined);
+    const native = await hooks.onRequest(body, { ...ctx, path: '/compact' });
+    assert.equal(native[MARKER].patches.selected.compact, undefined);
+    const retry = await hooks.onRequest(body, ctx);
+    const patches = retry[MARKER].patches;
+    assert.equal(patches.other.compact, undefined);
+    assert.equal(patches.selected.compact.trigger, 'provider-limit');
+    assert.notEqual(patches.selected.session, marked[MARKER].patches.selected.session);
+    assert.deepEqual(route(retry, ctx, 'other').request[key], body[key]);
+    await hooks.onResponse({ usage: failed.usage }, { ...ctx, request: retry, success: true });
+    await hooks.onResponse(failed, { ...ctx, request: marked, success: false });
+    const next = await hooks.onRequest(body, ctx);
+    assert.equal(next[MARKER].patches.selected.session, patches.selected.session);
+    const fresh = await hooks.onRequest({ model: body.model, [key]: history(0, 'New native window') }, ctx);
+    assert.equal(fresh[MARKER].patches.selected.requests, 1);
+    assert.equal(fresh[MARKER].patches.selected.compact, undefined);
+  }
+});
+
+test('usage lookup distinguishes a stream failure from stale, unrelated and overlapping failures', async () => {
+  const dir = join(process.env.XDG_CONFIG_HOME, 'magpie');
+  await mkdir(dir, { recursive: true });
+  const now = Date.now();
+  const ctx = { ...context('active'), state: { dispatched: now }, path: '/v1/responses', stream: true,
+    request: { model: 'group/rotation' }, success: false };
+  const row = { session: 'active', agent: 'codex', req: ctx.request.model, ep: ctx.path, provider: 'selected',
+    t: new Date(now).toISOString(), request_type: 'stream', status: 200, stop: 'failed',
+    err: 'This session has reached the limit of 100 requests.' };
+  const unrelated = [{ ...row, t: new Date(now - 1000).toISOString() }, { ...row, session: 'different' },
+    { ...row, kind: 'collab_spawn' }, { ...row, req: 'other/model' }];
+  const lookup = async (...results) => {
+    const lines = [...unrelated, ...results].map(result => JSON.stringify(result));
+    await writeFile(join(dir, 'usage.jsonl'), lines.join('\n') + '\n');
+    return limitedProvider(null, ctx, {});
+  };
+  assert.equal(await lookup(row), 'selected');
+  const native = { native: true, directProvider: 'selected', backupModel: 'backup/model' };
+  assert.equal(await limitedProvider({ error: { message: row.err } }, ctx, native), undefined);
+  const timeout = { ...row, status: 524, err: 'A timeout occurred' };
+  assert.equal(await lookup(timeout), undefined);
+  assert.equal(await lookup(row, timeout), undefined);
+});
+
 test('long handoffs and subagents preserve native encrypted context on the original request', async () => {
   for (const backupModel of ['', 'restricted/model']) {
     const ctx = { ...context(`local-${backupModel}`), kind: 'subagent', options: { ...options, backupModel } };
-    const input = history(96);
+    const input = history(99);
     input.splice(3, 0, { role: 'developer', content: 'Project rules' }, { type: 'compaction', encrypted_content: 'native' });
     input.push({ type: 'function_call', call_id: 'read' }, { type: 'function_call_output', call_id: 'read', output: 'done' });
     const body = { model: 'selected/model', input, stream: true };
@@ -68,10 +144,10 @@ test('long handoffs and subagents preserve native encrypted context on the origi
 test('default fallback keeps native requests and folds repeated windows without a model call', async () => {
   const before = summaryCalls.length;
   const ctx = { ...context('default'), options: { ...options, backupModel: '' } };
-  const body = { model: 'selected/model', input: history(96) };
+  const body = { model: 'selected/model', input: history(99) };
   const native = route(await hooks.onRequest({ ...body, input: [...body.input, { role: 'user', content: CODEX_COMPACT }] }, ctx), ctx);
   assert.equal(native.request.input.length, body.input.length + 1);
-  for (const turns of [96, 193]) {
+  for (const turns of [99, 199]) {
     const { request } = route(await hooks.onRequest({ ...body, input: history(turns) }, ctx), ctx);
     assert.ok(historyReplies(request, 'responses') < 95);
     assert.ok(JSON.stringify(request.input).includes(`Step ${turns - 1}`));
@@ -81,7 +157,7 @@ test('default fallback keeps native requests and folds repeated windows without 
 
 test('a denied backup falls back in the same request and is not retried on continue', async () => {
   const ctx = { ...context('denied'), options: { ...options, backupModel: 'restricted/model' } };
-  const body = { model: 'selected/model', input: history(96) };
+  const body = { model: 'selected/model', input: history(99) };
   const before = summaryCalls.length;
   for (let i = 0; i < 2; i++) {
     const result = route(await hooks.onRequest(body, ctx), ctx);
@@ -108,7 +184,7 @@ test('an interrupted old call does not pin the window or invent a result, and re
 
 test('local folding retains generated images and computer screenshots as image inputs', async () => {
   const ctx = { ...context('media'), options: { ...options, backupModel: '' } };
-  const input = history(96);
+  const input = history(99);
   const screenshot = 'data:image/png;base64,' + 'A'.repeat(2000);
   input.splice(1, 0, { type: 'image_generation_call', result: 'QUJD', output_format: 'webp' },
     { type: 'computer_call', call_id: 'screen', action: { type: 'screenshot' } },
@@ -120,7 +196,7 @@ test('local folding retains generated images and computer screenshots as image i
 
 test('Claude server search results stay available after local folding', async () => {
   const ctx = { protocol: 'anthropic', agent: 'claude', session: 'search', options: { ...options, backupModel: '' } };
-  const messages = history(96);
+  const messages = history(99);
   messages.splice(1, 0, { role: 'assistant', content: [
     { type: 'server_tool_use', id: 'search', name: 'web_search', input: { query: 'API docs' } },
     { type: 'web_search_tool_result', tool_use_id: 'search', content: [{ type: 'web_search_result', url: 'https://example.org/api', title: 'Docs', encrypted_content: 'opaque' }] },
@@ -153,7 +229,7 @@ test('parallel tools, reasoning and commentary within a response count once', ()
 test('quoted compaction text keeps ordinary task routing and is restored upstream', async () => {
   const ctx = context('quoted');
   const question = `Explain this log: ${CODEX_COMPACT}`;
-  const body = { model: 'selected/model', input: [...history(97), { role: 'user', content: question }], client_metadata: { 'x-codex-turn-metadata': '{"request_kind":"turn"}' } };
+  const body = { model: 'selected/model', input: [...history(99), { role: 'user', content: question }], client_metadata: { 'x-codex-turn-metadata': '{"request_kind":"turn"}' } };
   assert.equal(compacting(body, ctx), false);
   const handled = await hooks.onRequest(body, ctx);
   const { request } = route(handled, ctx);
@@ -164,7 +240,7 @@ test('quoted compaction text keeps ordinary task routing and is restored upstrea
 
 test('native compaction reuses the saved summary and renews the upstream cache session', async () => {
   const ctx = context('native-summary');
-  const input = history(96);
+  const input = history(99);
   const short = await hooks.onRequest({ model: 'selected/model', input }, ctx);
   const first = route(short, ctx).request;
   assert.ok(first.input.length <= 14);
@@ -183,7 +259,7 @@ test('a slow backup falls back locally within the same hook budget and its late 
   const ctx = { ...context('short-timeout'), options: { ...options, gatewayTimeoutMs: 100 } };
   summaryDelay = 150;
   const before = summaryCalls.length;
-  const body = { model: 'selected/model', input: history(96) };
+  const body = { model: 'selected/model', input: history(99) };
   const pending = await hooks.onRequest(structuredClone(body), ctx);
   const first = route(pending, ctx).request;
   assert.ok(historyReplies(first, 'responses') < 95);
@@ -204,7 +280,7 @@ test('when the asynchronous hook is unavailable, long histories still fold on se
     const ctx = { ...context('missing-hook'), protocol };
     const key = protocol === 'responses' ? 'input' : 'messages';
     for (const model of ['selected/model', 'group/test']) {
-      const body = { model, [key]: history(98), stream: true };
+      const body = { model, [key]: history(99), stream: true };
       const guarded = route(body, ctx).request;
       assert.ok(guarded);
       assert.equal(guarded.model, model);
@@ -224,7 +300,7 @@ test('when the asynchronous hook is unavailable, long histories still fold on se
 
 test('group summaries use only history actually delivered to the selected member', async () => {
   const ctx = context('rotation');
-  const input = history(95, 'Selected group work');
+  const input = history(98, 'Selected group work');
   const before = summaryCalls.length;
   const marked = await hooks.onRequest({ model: 'group/rotation', input }, ctx);
   assert.equal(summaryCalls.length, before);

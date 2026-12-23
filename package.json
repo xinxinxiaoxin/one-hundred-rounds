@@ -1,6 +1,6 @@
 {
   "name": "one-hundred-rounds",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "private": true,
   "type": "module",
   "main": "./index.mjs",
@@ -26,7 +26,7 @@
       "enabled": true,
       "providers": [],
       "roundLimit": 95,
-      "fallbackAt": 97,
+      "fallbackAt": 100,
       "backupModel": "",
       "gatewayTimeoutMs": 30000
     }

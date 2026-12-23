@@ -34,7 +34,7 @@ async function mixedRoute({ ask, captures }, protocol, upstream, stream) {
   const endpoint = { responses: '/v1/responses', anthropic: '/v1/messages', chat: '/v1/chat/completions' }[upstream];
   const session = `mixed-${protocol}-${upstream}-${stream}`;
   let protectedSession;
-  for (const round of [95, 97]) {
+  for (const round of [95, 97, 100]) {
     const history = [{ role: 'user', content: 'Read the project files.' }];
     for (let turn = 1; turn < round; turn++) history.push(...toolPair(protocol, turn));
     const paths = new Set();
@@ -46,7 +46,7 @@ async function mixedRoute({ ask, captures }, protocol, upstream, stream) {
       const { path, body } = captures.at(-1);
       paths.add(path);
       const selected = path === endpoint;
-      const folded = selected && round === 97;
+      const folded = selected && round === 100;
       const items = body.input || body.messages;
       assert.equal(body.model, 'model');
       assert.equal(JSON.stringify(items).includes('Earlier conversation records'), folded);
@@ -66,7 +66,7 @@ async function mixedRoute({ ask, captures }, protocol, upstream, stream) {
       if (upstream === 'chat' && stream && !selected) {
         assert.equal(body.stream_options?.include_usage, undefined);
         assert.equal(result.body.usage, undefined);
-      } else checkUsage(result.body.usage, protocol, selected && round === 95);
+      } else checkUsage(result.body.usage, protocol, selected && round < 100);
     }
     assert.deepEqual(paths, new Set([endpoint, '/untouched' + endpoint]), session);
   }
@@ -84,8 +84,8 @@ async function fixedHistory({ ask, captures }, protocol) {
     const { body } = captures.at(-1);
     const key = protocol === 'anthropic' ? JSON.parse(body.metadata.user_id).session_id : body.prompt_cache_key;
     assert.ok(key && key !== session);
-    if (previous) assert.equal(key !== previous, count === 97, `${protocol} session change at request ${count}`);
-    checkUsage(result.body.usage, protocol, count === 95 || count === 96);
+    if (previous) assert.equal(key !== previous, count === 100, `${protocol} session change at request ${count}`);
+    checkUsage(result.body.usage, protocol, count >= 95 && count < 100);
     previous = key;
   }
 }
@@ -97,6 +97,6 @@ export async function runMixed(host) {
   }
   for (const protocol of ['responses', 'anthropic', 'chat']) {
     await fixedHistory(host, protocol);
-    console.log(`PASS streamed ${protocol} group: 101 requests with fixed history and a new upstream session at 97`);
+    console.log(`PASS streamed ${protocol} group: 101 requests with fixed history and a new upstream session at 100`);
   }
 }

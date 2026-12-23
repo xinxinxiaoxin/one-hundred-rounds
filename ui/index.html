@@ -61,7 +61,7 @@
             </div>
           </details>
           <p id="model-warning" class="note" aria-live="polite" hidden></p>
-          <p id="model-disclosure" class="note hint" hidden>所选模型会收到待压缩的会话内容，可能产生费用。Chat 路由组仅在本地折叠，按整组估算轮次。</p>
+          <p id="model-disclosure" class="note hint" hidden>所选模型会收到待压缩的会话内容，可能产生费用。Chat 路由组按整组估算轮次，仅在本地折叠。其他路由组可在第 99 轮成功后预先生成摘要。</p>
         </div>
         <p id="catalog-error" role="alert" hidden></p>
         <p class="caption">支持 Codex、Claude 和反重力。混合路由组只保护勾选的供应商。</p>
@@ -71,11 +71,15 @@
         <div class="list timeline">
           <div class="step">
             <span class="value" id="round-limit">第 95 轮</span>
-            <div><strong>提示客户端压缩</strong><p class="hint">由客户端决定是否执行原生压缩。</p></div>
+            <div><strong>优先使用原生压缩</strong><p class="hint">从本轮到第 99 轮，每次成功回复都提示客户端压缩，由客户端决定何时执行。</p></div>
           </div>
           <div class="step">
-            <span class="value" id="fallback-at">第 97 轮</span>
-            <div><strong id="fallback-title">本地折叠</strong><p class="hint" id="fallback-help">如果客户端仍发送长历史，把早期记录整理成文本，保留近期工具调用和结果。</p></div>
+            <span class="value" id="fallback-at">第 100 轮</span>
+            <div>
+              <strong id="fallback-title">沿用原窗口时，启用本地折叠</strong>
+              <p class="hint" id="fallback-help">保留指令、助手回复和近期工具调用及结果。过长的早期工具记录只摘取关键片段。</p>
+              <p class="hint">若供应商提前报出 100 轮上限，下次在同一窗口向该供应商重试时也可提前兜底。</p>
+            </div>
           </div>
         </div>
         <p class="caption">工具执行后的续接请求也算一轮。压缩后，从保留的历史继续计数。</p>

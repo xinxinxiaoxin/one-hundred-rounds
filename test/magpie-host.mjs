@@ -105,7 +105,8 @@ const upstream = http.createServer(async (req, res) => {
       }
       const chunk = { id: result.id, object: 'chat.completion.chunk', created: 1, model: body.model };
       const chunks = [{ ...chunk, choices: [{ index: 0, delta: message, finish_reason: null }] }, { ...chunk, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }];
-      if (body.stream_options?.include_usage) chunks.push({ ...chunk, choices: [], usage: result.usage });
+      const noUsage = body.messages?.some(item => item.content === 'Fixture Chat without usage');
+      if (body.stream_options?.include_usage && !noUsage) chunks.push({ ...chunk, choices: [], usage: result.usage });
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       return res.end(chunks.map(event => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n');
     }
@@ -153,7 +154,7 @@ async function waitUntil(check, message) {
   }
 }
 
-async function ask(protocol, model, items, session, stream = false) {
+async function ask(protocol, model, items, session, stream = false, headers = {}) {
   const body = protocol === 'chat'
     ? { model, messages: items, stream, max_tokens: 1024, prompt_cache_key: session }
     : protocol === 'responses'
@@ -165,13 +166,45 @@ async function ask(protocol, model, items, session, stream = false) {
     method: 'POST', headers: {
       'content-type': 'application/json', authorization: `Bearer magpie-${agent}`, 'user-agent': `fixture-${agent}/1.0`,
       ...(session ? { 'x-magpie-session': session } : {}),
+      ...headers,
     }, body: JSON.stringify(body), signal: AbortSignal.timeout(40000),
   });
   const raw = await response.text();
   if (!stream || response.status >= 400) return { status: response.status, body: JSON.parse(raw) };
   const events = raw.split('\n').filter(line => line.startsWith('data: ') && line !== 'data: [DONE]').map(line => JSON.parse(line.slice(6)));
   if (protocol === 'chat') return { status: response.status, body: events.findLast(event => event.usage) || {}, events };
-  return { status: response.status, body: events.find(event => event.type === 'response.completed')?.response || events.find(event => event.type === 'message_start')?.message, events };
+  const start = events.find(event => event.type === 'message_start')?.message;
+  const final = events.findLast(event => event.type === 'message_delta' && event.delta?.stop_reason);
+  const message = start && final ? { ...start, usage: { ...start.usage, ...final.usage } } : start;
+  return { status: response.status, body: events.find(event => event.type === 'response.completed')?.response || message, events };
+}
+
+async function checkEarlyRetry(protocol, model, items, atLimit, headers) {
+  const session = `early-${protocol}-${atLimit}`;
+  clientHandler = (_, res) => {
+    clientHandler = undefined;
+    const message = atLimit ? 'This session has reached the limit of 100 requests. Please compact your conversation.' : 'Invalid input format.';
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { type: 'invalid_request_error', message } }));
+    return true;
+  };
+  const before = captures.length;
+  const failed = await ask(protocol, model, items, session, true, headers);
+  assert.equal(failed.status, 400);
+  const retried = await ask(protocol, model, items, session, true, headers);
+  assert.equal(retried.status, 200);
+  assert.equal(captures.length - before, 2, '重试时发生了额外请求');
+  const first = captures[before].body;
+  const retry = captures.at(-1).body;
+  const key = body => protocol === 'anthropic' ? JSON.parse(body.metadata.user_id).session_id : body.prompt_cache_key;
+  assert.equal(key(retry) !== key(first), atLimit, session);
+  assert.equal(JSON.stringify(first).includes('Earlier conversation records'), false, session);
+  const delivered = JSON.stringify(retry.input || retry.messages);
+  assert.equal(delivered.includes('Earlier conversation records'), atLimit, session);
+  if (protocol === 'responses' && atLimit) {
+    assert.ok(delivered.includes('ERROR src/file.js:17 keep this'), '超长工具输出中间的错误诊断丢失');
+    assert.ok(delivered.includes('omitted'), '超长输出未标明省略部分');
+  }
 }
 
 try {
@@ -193,6 +226,7 @@ try {
   });
   await json(path.join(config, 'providers.json'), { groups, providers });
   assert.ok((await cli('data')).includes(config), '独立配置目录未生效');
+  // A saved 0.1.7 default must not re-enable early folding after an upgrade.
   const pluginSettings = { plugins: [{ spec: pluginRoot, options: {
     enabled: true, providers: ['selected', 'chatselected'], roundLimit: 95, fallbackAt: 97, backupModel: 'backup/model',
     gatewayTimeoutMs: Number(process.env.ROUND_GUARD_HOOK_BUDGET || 30000),
@@ -211,8 +245,11 @@ try {
   await mkdir(path.dirname(stateFile), { recursive: true });
   await writeFile(stateFile, '{"windows":');
   const inherited = [{ role: 'user', content: 'Resume this long task.' }];
-  for (let i = 0; i < 96; i++) inherited.push({ role: 'assistant', content: `Step ${i}` }, { role: 'user', content: 'Continue.' });
+  for (let i = 0; i < 99; i++) inherited.push({ role: 'assistant', content: `Step ${i}` }, { role: 'user', content: 'Continue.' });
   for (const protocol of ['responses', 'anthropic', 'chat']) {
+    const early = await ask(protocol, 'selected/model', inherited.slice(0, -2), 'degraded-early-' + protocol, true);
+    assert.equal(early.status, 200);
+    assert.doesNotMatch(JSON.stringify(captures.at(-1).body), /Earlier conversation records/);
     const before = captures.length;
     for (let i = 0; i < 2; i++) {
       const result = await ask(protocol, 'group/mixed', inherited, 'degraded-' + protocol, true);
@@ -229,7 +266,7 @@ try {
   }
   assert.equal(await readFile(stateFile, 'utf8'), '{"windows":');
   await json(stateFile, { windows: {} });
-  console.log('PASS 状态文件损坏时，三种协议仍按组选中成员本地折叠');
+  console.log('PASS 状态文件损坏时，三种协议第99轮保留历史，第100轮仅折叠组内选中成员');
   // Exercise the limiter through a provider outside the plugin selection.
   for (let count = 1; count <= 101; count++) {
     const plain = await ask('responses', 'untouched/model', [{ role: 'user', content: 'control' }], 'limit-control');
@@ -239,7 +276,6 @@ try {
   for (const protocol of ['responses', 'anthropic']) {
     const session = `fixture-${protocol}`;
     const items = [{ role: 'user', content: 'Read the files and continue the assigned task.' }];
-    let at95;
     const forwardedWindows = new Set();
     let lastKey;
     for (let count = 1; count <= 200; count++) {
@@ -254,14 +290,15 @@ try {
       }
       lastKey = upstreamKey;
       forwardedWindows.add(upstreamKey);
-      if (count === 95) {
-        at95 = result.body.usage;
-        assert.ok((protocol === 'responses' ? at95.total_tokens : at95.input_tokens) > 200000, JSON.stringify(at95));
+      if (count >= 95 && count < 100) {
+        const usage = result.body.usage;
+        assert.ok((protocol === 'responses' ? usage.total_tokens : usage.input_tokens) > 200000, JSON.stringify(usage));
+        assert.equal(captures.length - before, 1, '第100次请求前提前生成了摘要');
+        assert.equal((upstreamBody.input || upstreamBody.messages).length, items.length, '提前折叠了历史');
       }
-      if (count >= 97) {
-        const delivered = captures.at(-1).body;
-        assert.ok(JSON.stringify(delivered).includes('SUMMARY_OK'), `第${count}次没有应用摘要`);
-        assert.ok((delivered.input || delivered.messages).length < 200, '旧历史没有在下一周期再次压短');
+      if (count >= 100) {
+        assert.ok(JSON.stringify(upstreamBody).includes('SUMMARY_OK'), `第${count}次没有应用摘要`);
+        assert.ok((upstreamBody.input || upstreamBody.messages).length < 200, '旧历史没有在下一周期再次压短');
       }
       if (protocol === 'responses') {
         items.push({ type: 'function_call', call_id: `call_${count}`, name: 'read_file', arguments: '{}' }, { type: 'function_call_output', call_id: `call_${count}`, output: `read ${count}` });
@@ -272,7 +309,7 @@ try {
     assert.ok(forwardedWindows.size >= 3, `${protocol} 未完成两次窗口切换`);
     const summaries = captures.filter(row => row.body.instructions?.includes('Summarize this coding conversation'));
     assert.ok(summaries.length > 0);
-    console.log(`PASS ${protocol}: 95轮信号、97轮摘要、200轮连续续接`);
+    console.log(`PASS ${protocol}: 95–99轮持续提示、100轮摘要、200轮连续续接`);
     const result = await ask(protocol, 'untouched/model', items, `other-${protocol}`, false);
     assert.equal(result.status, 200);
     assert.equal(result.body.usage.input_tokens, 100);
@@ -289,8 +326,14 @@ try {
   console.log('PASS 上游按会话累计100次限制，两协议均完成200次续跑');
   const { runChat } = await import('./chat-host.mjs');
   await runChat({ ask, captures });
+  const chatHistory = inherited.slice(0, 189);
+  chatHistory[0] = { role: 'user', content: 'Fixture Chat without usage' };
+  const chatNoUsage = await ask('chat', 'chatselected/model', chatHistory, 'chat-no-usage', true);
+  assert.equal(chatNoUsage.status, 200);
+  assert.ok(chatNoUsage.body.usage?.prompt_tokens > 200000, '第95轮的 Chat 最后一个流事件未附加压缩提示');
+  console.log('PASS Chat 上游省略 usage 时，流式响应仍包含第95轮的提示');
   const compactHistory = [{ role: 'user', content: 'native reuse task' }];
-  for (let i = 0; i < 96; i++) compactHistory.push({ role: 'assistant', content: `step ${i}` }, { role: 'user', content: 'Continue' });
+  for (let i = 0; i < 99; i++) compactHistory.push({ role: 'assistant', content: `step ${i}` }, { role: 'user', content: 'Continue' });
   const compacted = await ask('responses', 'selected/model', compactHistory, 'native-reuse');
   assert.equal(compacted.status, 200);
   const native = await ask('responses', 'selected/model', [...compactHistory, { role: 'user', content: 'You are performing a CONTEXT CHECKPOINT COMPACTION.' }], 'native-reuse');
@@ -313,15 +356,16 @@ try {
     for (let round = 91; round <= 100; round++) {
       const result = await ask('responses', 'group/protected', oldHistory, session);
       assert.equal(result.status, 200, JSON.stringify(result));
-      if (round === 96) {
+      if (round < 99) assert.equal(captures.length - before, round - 90, '组内备用摘要提前启动');
+      if (round === 99) {
         // Control when the next turn arrives relative to the asynchronous summary.
         await waitUntil(() => captures.slice(before).some(row => row.body.instructions?.includes('Summarize this coding conversation')), '路由组备用摘要未启动');
         if (!pending) await waitUntil(async () => {
           const { windows } = JSON.parse(await readFile(stateFile, 'utf8'));
-          return Object.entries(windows).some(([key, window]) => !state.windows[key] && window.providers.selected?.compact?.text?.includes('SUMMARY_OK'));
+          return Object.entries(windows).some(([key, window]) => !state.windows[key] && window.providers.selected?.ready?.text?.includes('SUMMARY_OK'));
         }, '路由组备用摘要未保存');
       }
-      if (round >= 97) {
+      if (round === 100) {
         const expected = pending ? 'Earlier conversation records' : 'SUMMARY_OK';
         assert.ok(JSON.stringify(captures.at(-1).body.input).includes(expected), session);
       }
@@ -331,7 +375,7 @@ try {
   }
   console.log('PASS 路由组按实际供应商应用已就绪的摘要，摘要未就绪时立即本地折叠');
   const longHistory = [...oldHistory];
-  for (let index = 0; index < 8; index++) longHistory.push({ role: 'assistant', content: `extra ${index}` }, { role: 'user', content: `next ${index}` });
+  for (let index = 0; index < 9; index++) longHistory.push({ role: 'assistant', content: `extra ${index}` }, { role: 'user', content: `next ${index}` });
   if (process.env.ROUND_GUARD_SLOW === '1') {
     waitForSummary = () => delay(Number(process.env.ROUND_GUARD_HOOK_BUDGET || 30000) < 3000 ? 1500 : 27000);
     const before = captures.length;
@@ -367,6 +411,20 @@ try {
   pluginSettings.plugins[0].options.backupModel = '';
   await json(path.join(config, 'plugins.json'), pluginSettings);
   await delay(1500);
+  const earlyHistory = inherited.slice(0, 51);
+  await checkEarlyRetry('responses', 'selected/model', earlyHistory, false);
+  await checkEarlyRetry('responses', 'selected/model', [
+    earlyHistory[0],
+    { type: 'function_call', call_id: 'test', name: 'check', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'test', output: 'x'.repeat(85000) + '\nERROR src/file.js:17 keep this\n' + 'y'.repeat(85000) },
+    ...earlyHistory.slice(1),
+  ], true, { 'x-openai-subagent': 'collab_spawn' });
+  await checkEarlyRetry('anthropic', 'group/protected', earlyHistory, true, { 'x-claude-code-agent-id': 'a045619e31111' });
+  await checkEarlyRetry('chat', 'group/protected', earlyHistory, true);
+  console.log('PASS 三种协议提前达限后立即重试时折叠，保留超长输出中段诊断，普通400保持原样');
+  const nativeOnly = await ask('responses', 'selected/model', [...longHistory, { role: 'user', content: 'You are performing a CONTEXT CHECKPOINT COMPACTION.' }], 'native-only');
+  assert.equal(nativeOnly.status, 200);
+  assert.equal(captures.at(-1).body.input.length, longHistory.length + 1, '原生压缩请求被提前折叠');
   for (const protocol of ['responses', 'anthropic', 'chat']) {
     const session = `local-${protocol}`;
     const before = captures.length;

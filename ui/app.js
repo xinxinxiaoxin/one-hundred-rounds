@@ -14,6 +14,7 @@ const refresh = $('#refresh-models');
 const catalogError = $('#catalog-error');
 const save = $('#save');
 const providerChanges = new Map();
+const fallbackAt = 100;
 let saved = {};
 let catalog;
 let selectedModel = '';
@@ -25,9 +26,8 @@ let reading = false;
 
 function displayThresholds() {
   const limit = Number.isInteger(saved.roundLimit) && saved.roundLimit >= 2 && saved.roundLimit <= 95 ? saved.roundLimit : 95;
-  const fallback = Number.isInteger(saved.fallbackAt) && saved.fallbackAt > limit && saved.fallbackAt < 100 ? saved.fallbackAt : 97;
   $('#round-limit').textContent = `第 ${limit} 轮`;
-  $('#fallback-at').textContent = `第 ${fallback} 轮`;
+  $('#fallback-at').textContent = `第 ${fallbackAt} 轮`;
 }
 
 function showStatus(text, error = false) {
@@ -139,10 +139,10 @@ function modelPreview() {
   warning.textContent = warning.hidden ? '' : modelValidationError;
   $('#model-disclosure').hidden = !selectedModel;
   modelHelp.textContent = selectedModel ? '可接手直连模型的原生压缩。' : '本地折叠无需额外调用模型。';
-  $('#fallback-title').textContent = selectedModel ? '优先使用备用摘要' : '本地折叠';
+  $('#fallback-title').textContent = selectedModel ? '沿用原窗口时，优先使用备用摘要' : '沿用原窗口时，启用本地折叠';
   $('#fallback-help').textContent = selectedModel
-    ? '如果摘要失败或超时，自动改用本地折叠。'
-    : '如果客户端仍发送长历史，把早期记录整理成文本，保留近期工具调用和结果。';
+    ? '直连时由备用模型生成摘要。摘要失败、超时或尚未就绪时，改用本地折叠。'
+    : '保留指令、助手回复和近期工具调用及结果。过长的早期工具记录只摘取关键片段。';
   if (!catalog) modelHelp.textContent = '目录暂不可用';
 }
 
@@ -374,7 +374,7 @@ save.addEventListener('click', async () => {
     const addingProvider = [...providerChanges.values()].includes(true);
     let problem;
     const result = await updateOptions(async current => {
-      const updated = { ...current };
+      const updated = { ...current, fallbackAt };
       if (changedEnabled) updated.enabled = enabled.checked;
       if (problem) return updated; // Retry a pause-only write without applying rejected edits.
       const protecting = (changedEnabled && enabled.checked) || addingProvider;

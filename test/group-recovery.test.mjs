@@ -4,7 +4,7 @@ import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { MARKER } from '../lib/policy.js';
+import { CODEX_COMPACT, MARKER } from '../lib/policy.js';
 
 const folder = await mkdtemp(join(tmpdir(), 'round-guard-group-'));
 process.env.XDG_CONFIG_HOME = folder;
@@ -26,13 +26,13 @@ globalThis.fetch = async (url, init) => {
 };
 after(() => { globalThis.fetch = originalFetch; });
 
-function history(version = 'a') {
+function history(replies = 99, version = 'a') {
   const items = [{ role: 'user', content: 'Task' }];
-  for (let i = 0; i < 12; i++) items.push({ role: 'assistant', content: `${version}${i}` }, { role: 'user', content: 'Continue' });
+  for (let i = 0; i < replies; i++) items.push({ role: 'assistant', content: `${version}${i}` }, { role: 'user', content: 'Continue' });
   return items;
 }
 
-const context = session => ({ protocol: 'responses', session, options: { providers: ['chosen'], backupModel: 'backup/model', roundLimit: 11, fallbackAt: 13, gatewayTimeoutMs: 1000 } });
+const context = session => ({ protocol: 'responses', session, options: { providers: ['chosen'], backupModel: 'backup/model', fallbackAt: 97, gatewayTimeoutMs: 1000 } });
 const group = (ctx, input = history()) => hooks.onRequest({ model: 'group/work', input }, ctx);
 const direct = (ctx, input = history()) => hooks.onRequest({ model: 'chosen/model', input }, ctx);
 function delivered(ctx, request, provider = 'chosen') {
@@ -52,14 +52,26 @@ async function until(read) {
   assert.fail('Expected asynchronous summary state was never reached');
 }
 
-test('groups fold long handoffs locally by default and persist only the selected route', async () => {
+test('groups keep the original window through 99 and fold at 100 even with a legacy setting', async () => {
   const ctx = context('local-group');
   ctx.options.backupModel = '';
   const before = summaries.length;
+  let session;
+  for (let round = 95; round <= 99; round++) {
+    const request = await group(ctx, history(round - 1));
+    const patch = request[MARKER].patches.chosen;
+    session ??= patch.session;
+    assert.equal(request[MARKER].roundLimit, 95);
+    assert.equal(patch.requests, round);
+    assert.equal(patch.session, session);
+    assert.equal(patch.compact, undefined);
+    await delivered(ctx, request);
+  }
   const request = await group(ctx);
   const patch = request[MARKER].patches.chosen;
+  assert.notEqual(patch.session, session);
   assert.equal(patch.compact.local, true);
-  assert.ok(patch.requests < ctx.options.roundLimit);
+  assert.ok(patch.requests < 95);
   await delivered(ctx, request);
   const next = await group(ctx);
   assert.equal(next[MARKER].patches.chosen.session, patch.session);
@@ -67,25 +79,86 @@ test('groups fold long handoffs locally by default and persist only the selected
   assert.equal(summaries.length, before);
 });
 
-const nearLimit = version => history(version).slice(0, -2);
-
 test('intermittently missing group usage cannot reset the safety counter', async () => {
   const ctx = context('missing-reports');
   ctx.options.backupModel = '';
-  const sessions = [];
-  const counts = [];
-  for (let round = 1; round <= 27; round++) {
-    const request = await group(ctx, history().slice(0, 1));
+  ctx.options.fallbackAt = 13;
+  const fixed = history(0);
+  let session;
+  for (let round = 1; round <= 199; round++) {
+    const request = await group(ctx, fixed);
     const patch = request[MARKER].patches.chosen;
-    sessions.push(patch.session);
-    counts.push(patch.requests);
-    if (round % 2 === 0 && round <= 12) await delivered(ctx, request);
+    assert.equal(patch.requests, (round - 1) % 99 + 1);
+    if (session) assert.equal(patch.session !== session, round === 100 || round === 199);
+    session = patch.session;
+    if (round % 2 === 0 && round < 100) await delivered(ctx, request);
   }
-  assert.equal(new Set(sessions.slice(0, 12)).size, 1);
-  assert.notEqual(sessions[11], sessions[12]);
-  assert.equal(new Set(sessions.slice(12, 24)).size, 1);
-  assert.notEqual(sessions[23], sessions[24]);
-  assert.deepEqual(counts, sessions.map((_, i) => i % 12 + 1));
+});
+
+test('a handoff at request 99 counts an unreported attempt before retrying the same history', async () => {
+  const ctx = context('late-handoff');
+  ctx.options.backupModel = '';
+  const inherited = history(98);
+  const first = (await group(ctx, inherited))[MARKER].patches.chosen;
+  assert.equal(first.requests, 99);
+  assert.equal(first.compact, undefined);
+  const next = (await group(ctx, inherited))[MARKER].patches.chosen;
+  assert.notEqual(next.session, first.session);
+  assert.equal(next.compact.trigger, 'round-100');
+});
+
+test('a member that rejects a request releases its peers’ reservations', async () => {
+  const ctx = context('rejected-member');
+  ctx.options.providers.push('second');
+  ctx.options.backupModel = '';
+  const at98 = await group(ctx, history(97));
+  const earlier = at98[MARKER].patches.second;
+  assert.equal(earlier.requests, 98);
+  await delivered(ctx, at98, 'second');
+  const body = await group(ctx, history(97));
+  const reply = { error: { message: 'This session has reached the limit of 100 requests.' }, usage: { [MARKER]: { provider: 'chosen' } } };
+  await hooks.onResponse(reply, { ...ctx, request: body, success: false });
+  const retry = (await group(ctx, history(97)))[MARKER].patches;
+  assert.equal(retry.chosen.compact.trigger, 'provider-limit');
+  assert.equal(retry.second.requests, 99);
+  assert.equal(retry.second.session, earlier.session);
+  assert.equal(retry.second.compact, undefined);
+});
+
+test('a confirmed peer releases its reservation even when a previous report was lost', async () => {
+  const ctx = context('partial-reports');
+  ctx.options.providers.push('second');
+  ctx.options.backupModel = '';
+  const fixed = history(97);
+  const first = await group(ctx, fixed);
+  await delivered(ctx, first, null);
+  await delivered(ctx, await group(ctx, fixed), 'second');
+  const next = (await group(ctx, fixed))[MARKER].patches;
+  assert.equal(next.chosen.requests, 99);
+  assert.equal(next.chosen.session, first[MARKER].patches.chosen.session);
+  assert.equal(next.chosen.compact, undefined);
+  assert.equal(next.second.compact.trigger, 'round-100');
+});
+
+test('Messages history growth absorbs an unreported reservation before request 100', async () => {
+  const ctx = { ...context('messages-missing-report'), protocol: 'anthropic' };
+  ctx.options.backupModel = '';
+  const messages = replies => ({ model: 'group/work', messages: history(replies) });
+  const first = await hooks.onRequest(messages(96), ctx);
+  assert.equal(first[MARKER].patches.chosen.requests, 97);
+  await hooks.onResponse({ usage: {} }, { ...ctx, request: first, success: true });
+
+  const second = await hooks.onRequest(messages(97), ctx);
+  assert.equal(second[MARKER].patches.chosen.requests, 98);
+  await delivered(ctx, second);
+
+  const third = await hooks.onRequest(messages(98), ctx);
+  assert.equal(third[MARKER].patches.chosen.requests, 99);
+  assert.equal(third[MARKER].patches.chosen.compact, undefined);
+  await delivered(ctx, third);
+
+  const fourth = await hooks.onRequest(messages(99), ctx);
+  assert.equal(fourth[MARKER].patches.chosen.compact.trigger, 'round-100');
 });
 
 test('confirmed turns on another protected member do not consume this member’s budget', async () => {
@@ -94,7 +167,7 @@ test('confirmed turns on another protected member do not consume this member’s
   ctx.options.backupModel = '';
   for (let i = 0; i < 20; i++) {
     const provider = i % 2 ? 'second' : 'chosen';
-    const request = await group(ctx, history().slice(0, 1));
+    const request = await group(ctx, history(0));
     assert.equal(request[MARKER].patches[provider].requests, Math.floor(i / 2) + 1);
     await delivered(ctx, request, provider);
   }
@@ -105,7 +178,7 @@ test('parallel responses settle only their own reservations in either completion
     const ctx = context('parallel-members-' + reverse);
     ctx.options.providers.push('second');
     ctx.options.backupModel = '';
-    const fixed = history().slice(0, 1);
+    const fixed = history(0);
     const batch = await Promise.all(Array.from({ length: 10 }, () => group(ctx, fixed)));
     const first = batch[0][MARKER].patches;
     const pairs = batch.map((request, i) => [request, i === 9 ? 'second' : 'chosen']);
@@ -121,13 +194,11 @@ test('a reservation at rollover leaves the previous confirmed window available t
   const ctx = context('unused-rollover');
   ctx.options.providers.push('second');
   ctx.options.backupModel = '';
-  const fixed = history().slice(0, 1);
-  let confirmed;
-  for (let i = 0; i < 12; i++) {
-    confirmed = await group(ctx, fixed);
-    await delivered(ctx, confirmed);
-  }
+  const fixed = history(0);
+  const confirmed = await group(ctx, history(98));
+  await delivered(ctx, confirmed);
   const skipped = await group(ctx, fixed);
+  assert.equal(skipped[MARKER].patches.second.requests, 1);
   await delivered(ctx, skipped, 'second');
   const { key, patches } = confirmed[MARKER];
   assert.equal((await stateOf(key)).upstreamSession, patches.chosen.session);
@@ -142,10 +213,12 @@ test('group continuations with no visible replies preserve the previous response
   Object.assign(ctx.options, { roundLimit: 2, fallbackAt: 3 });
   const start = summaries.length;
   const input = Array.from({ length: 13 }, () => ({ role: 'user', content: 'Continue' }));
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 100; i++) {
     const body = { model: 'group/work', previous_response_id: 'prev', input };
     const request = await hooks.onRequest(body, ctx);
     assert.equal(request[MARKER].patches.chosen.compact, undefined);
+    assert.equal(request[MARKER].patches.chosen.requests, i === 99 ? 1 : i + 1);
+    assert.equal(request.previous_response_id, 'prev');
     await delivered(ctx, request);
   }
   assert.equal(summaries.length, start);
@@ -154,8 +227,8 @@ test('group continuations with no visible replies preserve the previous response
 test('pending group summaries never delay the local fallback or restore a retired session', async () => {
   const ctx = context('pending-group');
   const start = summaries.length;
-  const first = await group(ctx, nearLimit());
-  const late = await group(ctx, nearLimit());
+  const first = await group(ctx, history(98));
+  const late = await group(ctx, history(98));
   await delivered(ctx, first);
   const task = await until(() => summaries[start]);
   const pending = await group(ctx);
@@ -171,43 +244,50 @@ test('pending group summaries never delay the local fallback or restore a retire
   const state = await stateOf(key);
   assert.equal(state.compact.local, true);
   assert.equal(state.upstreamSession, accepted[MARKER].patches.chosen.session);
-  assert.ok(state.requests < ctx.options.roundLimit);
+  assert.ok(state.requests < 95);
   assert.equal(summaries.length, start + 1);
 });
 
 test('rewritten group history replaces a pending job, preserving only the new result', async () => {
   const ctx = context('changed-group');
   const start = summaries.length;
-  const first = await group(ctx, nearLimit());
+  const first = await group(ctx, history(98));
   await delivered(ctx, first);
   const oldTask = await until(() => summaries[start]);
-  const fresh = await group(ctx, history('changed'));
+  const fresh = await group(ctx, history(99, 'changed'));
   await delivered(ctx, fresh);
   oldTask.fail();
   const key = first[MARKER].key;
   const current = await stateOf(key);
   assert.equal(current.compact.local, true);
   assert.equal(current.failures, undefined);
-  const replacement = await group(ctx, nearLimit('another'));
+  const replacement = await group(ctx, history(98, 'another'));
   const patch = replacement[MARKER].patches.chosen;
   assert.equal(patch.compact, undefined);
   assert.notEqual(patch.session, current.upstreamSession);
-  assert.equal(patch.requests, 12);
+  assert.equal(patch.requests, 99);
   await delivered(ctx, replacement);
   (await until(() => summaries[start + 1])).finish('Changed summary');
-  await until(async () => (await stateOf(key)).compact?.text === 'Changed summary');
+  await until(async () => (await stateOf(key)).ready?.text === 'Changed summary');
   assert.equal(summaries.length, start + 2);
 });
 
-test('group response accounting reuses the matched summary without reserializing old tool output', async () => {
+test('a summary prepared after 99 leaves native compaction intact and is reused at 100', async () => {
   const ctx = context('summary-validation');
   const start = summaries.length;
-  const input = nearLimit();
-  const first = await group(ctx, input);
+  const earlier = await group(ctx, history(97));
+  await delivered(ctx, earlier);
+  const first = await group(ctx, history(98));
+  assert.equal(summaries.length, start);
   await delivered(ctx, first);
   (await until(() => summaries[start])).finish();
   const key = first[MARKER].key;
-  await until(async () => (await stateOf(key)).compact?.text === 'Saved task');
+  await until(async () => (await stateOf(key)).ready?.text === 'Saved task');
+  const input = history();
+  const native = await group(ctx, [...input, { role: 'user', content: CODEX_COMPACT }]);
+  assert.equal(native[MARKER].native, true);
+  assert.equal(native[MARKER].patches.chosen.compact, undefined);
+  assert.equal(native[MARKER].patches.chosen.session, first[MARKER].patches.chosen.session);
   const request = await group(ctx, input);
   assert.equal(request[MARKER].patches.chosen.compact.text, 'Saved task');
   Object.defineProperty(input[2], 'toJSON', { value() { assert.fail('previously matched history was serialized again'); } });
@@ -228,7 +308,7 @@ test('a rejected direct summary folds immediately and revised history gets its o
   const retry = await direct(ctx);
   assert.equal(retry[MARKER].patches.chosen.session, patch.session);
   assert.equal(summaries.length, start + 1);
-  const revised = direct(ctx, history('changed'));
+  const revised = direct(ctx, history(99, 'changed'));
   (await until(() => summaries[start + 1])).finish('Replacement summary');
   const result = await revised;
   assert.equal(result[MARKER].patches.chosen.compact.text, 'Replacement summary');
@@ -240,9 +320,9 @@ test('a slow model catalog still forwards the direct request with the fallback c
   ctx.options.gatewayTimeoutMs = 300;
   delayCatalog = true;
   try {
-    const marked = await hooks.onRequest({ model: 'chosen/unlisted', input: history().slice(0, -4) }, ctx);
+    const marked = await hooks.onRequest({ model: 'chosen/unlisted', input: history(94) }, ctx);
     assert.equal(marked[MARKER]?.hold, undefined);
-    assert.equal(marked[MARKER].requests, 11);
+    assert.equal(marked[MARKER].requests, 95);
     assert.equal(marked[MARKER].context, 0);
   } finally { delayCatalog = false; }
 });

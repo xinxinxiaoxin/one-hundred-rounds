@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { digest } from '../lib/state.mjs';
+import { localFold } from '../lib/compact.mjs';
 import { MARKER, windowIdentity } from '../lib/policy.js';
 import * as guard from '../guard.middleware.js';
 
@@ -74,7 +75,32 @@ test('direct and group requests keep the parent and sibling windows isolated on 
   }
 });
 
-test('continuing immediately after two saved 403s uses local folding without a third summary request', async () => {
+test('0.1.7 group reservations survive an upgrade with only incremental history', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [] }));
+  process.env.XDG_CONFIG_HOME = await mkdtemp(join(tmpdir(), 'round-guard-upgrade-group-'));
+  const data = join(process.env.XDG_CONFIG_HOME, 'magpie', 'round-guard');
+  await mkdir(data, { recursive: true });
+  const ctx = { protocol: 'responses', session: 'resume-group', options };
+  const body = request(ctx.protocol, 'group/work', ctx.session, 'parent');
+  const chosen = { requests: 90, pending: 6, upstreamSession: 'previous' };
+  const windows = { [digest(windowIdentity(body, ctx))]: { requests: 96, providers: { chosen } } };
+  await writeFile(join(data, 'state.json'), JSON.stringify({ windows }));
+  const hooks = await import('../counter.hooks.js?upgrade-group');
+  for (let round = 97; round <= 99; round++) {
+    const { count, attempt } = await deliver(hooks, body, ctx);
+    assert.equal(count, round);
+    assert.equal(attempt.prompt_cache_key, chosen.upstreamSession);
+  }
+  const next = await deliver(hooks, body, ctx);
+  assert.equal(next.count, 1);
+  assert.notEqual(next.attempt.prompt_cache_key, chosen.upstreamSession);
+});
+
+test('two saved backup 403s cannot trigger a fold before request 100', async t => {
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert.ok(url.endsWith('/v1/models'));
+    return Response.json({ data: [{ id: 'chosen/model', context_window: 200000 }] });
+  });
   const folder = await mkdtemp(join(tmpdir(), 'round-guard-denied-'));
   process.env.XDG_CONFIG_HOME = folder;
   const data = join(folder, 'magpie', 'round-guard');
@@ -87,12 +113,15 @@ test('continuing immediately after two saved 403s uses local folding without a t
   await writeFile(join(data, 'state.json'), JSON.stringify({ windows }));
   const hooks = await import('../counter.hooks.js?resume');
   const { attempt, count } = await deliver(hooks, body, ctx);
-  assert.ok(count < 95);
+  assert.equal(count, 97);
+  assert.deepEqual(attempt.input, body.input);
   assert.equal(attempt.input.at(-1).content, 'Continue');
   const restarted = await import('../counter.hooks.js?resumed-again');
   const next = await deliver(restarted, body, ctx);
   assert.equal(next.count, count + 1);
   assert.deepEqual(next.attempt.input, attempt.input);
+  assert.equal((await deliver(restarted, body, ctx)).count, 99);
+  assert.match(JSON.stringify((await deliver(restarted, body, ctx)).attempt.input), /Earlier conversation records/);
 });
 
 test('saved summaries keep their progress and acquire a persistent session when upgrading from 0.1.0', async () => {
@@ -138,6 +167,32 @@ test('saved summaries keep their progress and acquire a persistent session when 
   }
 });
 
+test('an old 97 cut expires on upgrade, a new 100 cut survives restart', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'round-guard-old-cut-'));
+  process.env.XDG_CONFIG_HOME = folder;
+  const data = join(folder, 'magpie', 'round-guard');
+  await mkdir(data, { recursive: true });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [] }));
+  const ctx = { protocol: 'responses', session: 'legacy-cut', options: { ...options, fallbackAt: 97 } };
+  const body = request(ctx.protocol, 'chosen/model', ctx.session, 'parent');
+  for (let i = 0; i < 96; i++) body.input.push({ role: 'assistant', content: String(i) }, { role: 'user', content: 'Next' });
+  const chosen = { requests: 25, upstreamSession: 'saved', compact: localFold(body.input, ctx.protocol) };
+  const windows = { [digest(windowIdentity(body, ctx))]: { providers: { chosen } } };
+  await writeFile(join(data, 'state.json'), JSON.stringify({ windows }));
+  const hooks = await import('../counter.hooks.js?old-cut');
+  for (let i = 97; i < 100; i++) {
+    const { attempt, count } = await deliver(hooks, body, ctx);
+    assert.equal(count, i);
+    assert.deepEqual(attempt.input, body.input);
+  }
+  const atLimit = await deliver(hooks, body, ctx);
+  assert.match(JSON.stringify(atLimit.attempt.input), /Earlier conversation records/);
+  const restarted = await import('../counter.hooks.js?new-cut');
+  const next = await deliver(restarted, body, ctx);
+  assert.equal(next.count, atLimit.count + 1);
+  assert.deepEqual(next.attempt.input, atLimit.attempt.input);
+});
+
 test('the first request after upgrading migrates an explicit Codex window and its count exactly once', async () => {
   const folder = await mkdtemp(join(tmpdir(), 'round-guard-window-migration-'));
   process.env.XDG_CONFIG_HOME = folder;
@@ -166,12 +221,12 @@ test('incremental Responses count by explicit window and keep the server continu
     const body = request('responses', model, ctx.session, 'a');
     const first = await deliver(hooks, body, ctx);
     const session = first.attempt.prompt_cache_key;
-    for (let i = 1; i <= 4; i++) {
+    for (let i = 1; i <= 99; i++) {
       const input = 'Continue ' + i;
       const delta = { ...body, input, previous_response_id: 'resp_' + i };
       const { attempt, count } = await deliver(hooks, delta, ctx);
-      assert.equal(count, i < 4 ? i + 1 : 1);
-      assert.equal(attempt.prompt_cache_key === session, i < 4);
+      assert.equal(count, i < 99 ? i + 1 : 1);
+      assert.equal(attempt.prompt_cache_key === session, i < 99);
       assert.equal(attempt.previous_response_id, delta.previous_response_id);
       assert.equal(attempt.input, input);
     }
@@ -187,7 +242,7 @@ test('a partially written counter entry cannot suppress the handoff fallback', a
   const cases = ['chosen/model', 'group/work'].map(model => request(ctx.protocol, model, ctx.session, 'parent'));
   const windows = {};
   for (const body of cases) {
-    for (let i = 0; i < 96; i++) body.input.push({ role: 'assistant', content: String(i) }, { role: 'user', content: 'Next' });
+    for (let i = 0; i < 99; i++) body.input.push({ role: 'assistant', content: String(i) }, { role: 'user', content: 'Next' });
     windows[digest(windowIdentity(body, ctx))] = { providers: { chosen: { upstreamSession: 'old' } } };
   }
   await writeFile(join(data, 'state.json'), JSON.stringify({ windows }));
@@ -214,7 +269,7 @@ test('an unreadable counter file leaves the original intact while the task conti
   const hooks = await import('../counter.hooks.js?degraded');
   const ctx = { protocol: 'responses', options: { ...options, backupModel: 'other/model' } };
   const body = request('responses', 'chosen/model', 'read-error', 'parent');
-  for (let i = 0; i < 96; i++) body.input.push({ role: 'assistant', content: String(i) }, { role: 'user', content: 'Next' });
+  for (let i = 0; i < 99; i++) body.input.push({ role: 'assistant', content: String(i) }, { role: 'user', content: 'Next' });
   const marked = await hooks.onRequest(body, ctx);
   const mw = { ...ctx, state: {}, provider: { id: 'chosen' } };
   const attempt = structuredClone(marked || body);
