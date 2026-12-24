@@ -13,8 +13,12 @@ const modelCount = $('#model-count');
 const refresh = $('#refresh-models');
 const catalogError = $('#catalog-error');
 const save = $('#save');
+const nativeInput = $('#round-limit');
+const fallbackInput = $('#fallback-at');
+const resetTiming = $('#reset-timing');
+const timingError = $('#timing-error');
+const defaults = { roundLimit: 95, fallbackAt: 100 };
 const providerChanges = new Map();
-const fallbackAt = 100;
 let saved = {};
 let catalog;
 let selectedModel = '';
@@ -24,10 +28,47 @@ let selectedEntry;
 let modelValidationError = '';
 let reading = false;
 
-function displayThresholds() {
-  const limit = Number.isInteger(saved.roundLimit) && saved.roundLimit >= 2 && saved.roundLimit <= 95 ? saved.roundLimit : 95;
-  $('#round-limit').textContent = `第 ${limit} 轮`;
-  $('#fallback-at').textContent = `第 ${fallbackAt} 轮`;
+function timingOf(options) {
+  const { roundLimit, fallbackAt } = options;
+  if (!Number.isSafeInteger(roundLimit) || roundLimit < 2) return defaults;
+  if (options.timingVersion === 1 && Number.isSafeInteger(fallbackAt) && fallbackAt > roundLimit) {
+    return { roundLimit, fallbackAt };
+  }
+  return { ...defaults, roundLimit: Math.min(roundLimit, defaults.roundLimit) };
+}
+
+function displayThresholds(timing = timingOf(saved)) {
+  nativeInput.value = String(timing.roundLimit);
+  fallbackInput.value = String(timing.fallbackAt);
+  previewTiming();
+}
+
+function previewTiming() {
+  const start = Number(nativeInput.value);
+  const fallback = Number(fallbackInput.value);
+  const invalidStart = !Number.isSafeInteger(start) || start < 2;
+  const invalidFallback = !Number.isSafeInteger(fallback) || fallback < 3;
+  const reversed = !invalidStart && !invalidFallback && start >= fallback;
+  nativeInput.setAttribute('aria-invalid', String(invalidStart || reversed));
+  fallbackInput.setAttribute('aria-invalid', String(invalidFallback || reversed));
+  timingError.hidden = !invalidStart && !invalidFallback && !reversed;
+  timingError.textContent = invalidStart ? '原生压缩提醒请填写从 2 开始的整数。'
+    : invalidFallback ? '兜底轮次请填写从 3 开始的整数。'
+    : reversed ? '兜底轮次要晚于原生压缩提醒，至少相差一轮。' : '';
+  const range = fallback === start + 1 ? `第 ${start} 轮` : `第 ${start} 至 ${fallback - 1} 轮`;
+  $('#round-help').textContent = timingError.hidden
+    ? `${range}，每次成功回复后提醒客户端。具体压缩时间由客户端决定。`
+    : '客户端收到提醒后决定何时压缩。';
+  $('#timing-warning').hidden = !timingError.hidden || fallback <= 100;
+  resetTiming.disabled = start === defaults.roundLimit && fallback === defaults.fallbackAt;
+}
+
+function timingChanges() {
+  const original = timingOf(saved);
+  const changes = {};
+  if (Number(nativeInput.value) !== original.roundLimit) changes.roundLimit = Number(nativeInput.value);
+  if (Number(fallbackInput.value) !== original.fallbackAt) changes.fallbackAt = Number(fallbackInput.value);
+  return changes;
 }
 
 function showStatus(text, error = false) {
@@ -40,9 +81,12 @@ function choicesChanged() {
   return providerChanges.size > 0 || selectedModel !== (saved.backupModel || '');
 }
 
+function hasChanges() {
+  return enabled.checked !== (saved.enabled !== false) || choicesChanged() || Object.keys(timingChanges()).length > 0;
+}
+
 function updateSaveButton() {
-  const switchChanged = enabled.checked !== (saved.enabled !== false);
-  save.disabled = (!switchChanged && !choicesChanged()) || (reading && (enabled.checked || choicesChanged()));
+  save.disabled = !timingError.hidden || !hasChanges() || (reading && (enabled.checked || choicesChanged()));
   const hint = $('#switch-hint');
   if (!enabled.checked) hint.textContent = '暂停期间，保留已选供应商和模型。';
   else if (catalog && !catalog.providers.some(row => providerChanges.get(row.id) ?? saved.providers?.includes(row.id))) {
@@ -51,7 +95,7 @@ function updateSaveButton() {
 }
 
 function edited() {
-  showStatus(choicesChanged() || enabled.checked !== (saved.enabled !== false) ? '有未保存的更改' : '');
+  showStatus(hasChanges() ? '有未保存的更改' : '');
   updateSaveButton();
 }
 
@@ -139,10 +183,10 @@ function modelPreview() {
   warning.textContent = warning.hidden ? '' : modelValidationError;
   $('#model-disclosure').hidden = !selectedModel;
   modelHelp.textContent = selectedModel ? '可接手直连模型的原生压缩。' : '本地折叠无需额外调用模型。';
-  $('#fallback-title').textContent = selectedModel ? '沿用原窗口时，优先使用备用摘要' : '沿用原窗口时，启用本地折叠';
+  $('#fallback-title').textContent = selectedModel ? '备用摘要兜底' : '本地折叠兜底';
   $('#fallback-help').textContent = selectedModel
-    ? '直连时由备用模型生成摘要。摘要失败、超时或尚未就绪时，改用本地折叠。'
-    : '保留指令、助手回复和近期工具调用及结果。过长的早期工具记录只摘取关键片段。';
+    ? '如果还在原窗口，优先使用备用摘要。摘要失败、超时或尚未就绪时，改用本地折叠。'
+    : '如果还在原窗口，保留指令、助手回复和近期工具记录，摘取较早的长记录。';
   if (!catalog) modelHelp.textContent = '目录暂不可用';
 }
 
@@ -353,6 +397,16 @@ backup.addEventListener('change', () => {
 });
 enabled.addEventListener('change', edited);
 $('#paused').addEventListener('change', edited);
+for (const input of [nativeInput, fallbackInput]) {
+  input.addEventListener('input', () => {
+    previewTiming();
+    edited();
+  });
+}
+resetTiming.addEventListener('click', () => {
+  displayThresholds(defaults);
+  edited();
+});
 refresh.addEventListener('click', () => refreshCatalog(true));
 
 async function refreshCatalog(manual) {
@@ -361,20 +415,27 @@ async function refreshCatalog(manual) {
   const problem = await loadCatalog(manual);
   if ($('#status').textContent) return;
   if (problem) showStatus(catalog ? problem : '', true);
-  else if (choicesChanged() || enabled.checked !== (saved.enabled !== false)) edited();
+  else if (hasChanges()) edited();
   else if (manual && !modelValidationError) showStatus('列表已刷新。');
 }
 
 save.addEventListener('click', async () => {
+  if (!timingError.hidden) return;
   fields.disabled = true;
   showStatus('正在保存…');
   try {
     const changedEnabled = enabled.checked !== (saved.enabled !== false);
     const changedModel = selectedModel !== (saved.backupModel || '');
+    const timingEdits = timingChanges();
     const addingProvider = [...providerChanges.values()].includes(true);
     let problem;
     const result = await updateOptions(async current => {
-      const updated = { ...current, fallbackAt };
+      const timing = { ...timingOf(current), ...timingEdits };
+      if (timing.roundLimit >= timing.fallbackAt) {
+        problem = '其他页面已更改轮次，合并后提醒与兜底的顺序冲突。请重新打开页面再调整。';
+        return;
+      }
+      const updated = { ...current, ...timing, timingVersion: 1 };
       if (changedEnabled) updated.enabled = enabled.checked;
       if (problem) return updated; // Retry a pause-only write without applying rejected edits.
       const protecting = (changedEnabled && enabled.checked) || addingProvider;
@@ -420,7 +481,7 @@ save.addEventListener('click', async () => {
     displayThresholds();
     selectionPreview();
     modelPreview();
-    if (problem) showStatus(`保护开关已保存。${problem} 供应商和模型选择未保存。`, true);
+    if (problem) showStatus(`保护开关已保存，压缩时机已保留。${problem} 供应商和模型选择未保存。`, true);
     else showStatus(enabled.checked ? '已保存保护设置。' : '已保存，保护已暂停。');
   } catch (error) { showStatus(`保存失败。${error.message}`, true); }
   finally {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { optionsOf } from '../lib/policy.js';
 
 const app = await readFile(new URL('../ui/app.js', import.meta.url), 'utf8');
 const catalogScript = await readFile(new URL('../ui/catalog.js', import.meta.url), 'utf8');
@@ -28,6 +29,10 @@ class Element {
   change(value) {
     this.value = value;
     return this.listeners.change({ target: this });
+  }
+  input(value) {
+    this.value = String(value);
+    this.listeners.input();
   }
   setAttribute() {}
 }
@@ -135,8 +140,8 @@ async function settings(backupModel = 'saved/model', unavailableProvider, savedO
 
 test('old fallback settings show round 100 immediately and migrate on the next save', async () => {
   const page = await settings('', undefined, { roundLimit: 90, fallbackAt: 97 });
-  assert.equal(page.element('#round-limit').textContent, '第 90 轮');
-  assert.equal(page.element('#fallback-at').textContent, '第 100 轮');
+  assert.equal(page.element('#round-limit').value, '90');
+  assert.equal(page.element('#fallback-at').value, '100');
   assert.match(page.element('#fallback-title').textContent, /本地折叠/);
   assert.equal(page.writes, 0);
   await page.openModels();
@@ -147,6 +152,66 @@ test('old fallback settings show round 100 immediately and migrate on the next s
   assert.equal(page.options.fallbackAt, 100);
   assert.equal(page.options.roundLimit, 90);
   assert.equal(page.options.backupModel, 'new/model');
+});
+
+test('timing edits survive refresh and reopen, including an explicit 97, and can be reset separately', async () => {
+  const page = await settings('', undefined, { gatewayTimeoutMs: 1500, fallbackAt: 97 });
+  page.element('#round-limit').input(96);
+  page.element('#fallback-at').input(97);
+  await page.visibility(true);
+  assert.equal(page.element('#save').disabled, false);
+  assert.match(page.element('#round-help').textContent, /第 96 轮/);
+  await page.save();
+  assert.equal(page.writes, 1);
+  assert.equal(page.element('#save').disabled, true);
+  assert.equal(optionsOf(page.options).roundLimit, 96);
+  assert.equal(optionsOf(page.options).fallbackAt, 97);
+  assert.deepEqual(page.catalogReads, [false, false]);
+  const reopened = await settings('', undefined, page.options);
+  assert.equal(reopened.element('#round-limit').value, '96');
+  assert.equal(reopened.element('#fallback-at').value, '97');
+  reopened.element('#reset-timing').listeners.click();
+  assert.match(reopened.element('#round-help').textContent, /第 95 至 99 轮/);
+  await reopened.save();
+  assert.equal(reopened.options.roundLimit, 95);
+  assert.equal(reopened.options.fallbackAt, 100);
+  assert.equal(reopened.options.gatewayTimeoutMs, 1500);
+  assert.deepEqual(reopened.options.providers, ['existing']);
+});
+
+test('empty, fractional or unordered timings block saving until corrected', async () => {
+  const page = await settings('');
+  for (const [start, end] of [['', 90], [1, 90], [7.5, 90], [7, ''], [7, 9.5], [9, 8], [8, 8]]) {
+    page.element('#round-limit').input(start);
+    page.element('#fallback-at').input(end);
+    assert.equal(page.element('#timing-error').hidden, false);
+    assert.equal(page.element('#save').disabled, true);
+    await page.save();
+  }
+  assert.equal(page.writes, 0);
+  page.element('#round-limit').input(105);
+  page.element('#fallback-at').input(110);
+  assert.equal(page.element('#timing-error').hidden, true);
+  assert.equal(page.element('#timing-warning').hidden, false);
+  await page.save();
+  assert.equal(optionsOf(page.options).roundLimit, 105);
+  assert.equal(optionsOf(page.options).fallbackAt, 110);
+});
+
+test('a save retry merges only edited timing fields and rejects a conflicting pair', async () => {
+  const page = await settings('');
+  page.element('#round-limit').input(80);
+  page.onNextWrite({ timingVersion: 1, roundLimit: 85, fallbackAt: 90 });
+  await page.save();
+  assert.equal(page.options.roundLimit, 80);
+  assert.equal(page.options.fallbackAt, 90);
+  assert.equal(page.element('#fallback-at').value, '90');
+  page.element('#fallback-at').input(83);
+  page.onNextWrite({ roundLimit: 85 });
+  await page.save();
+  assert.match(page.status, /轮次.*冲突/);
+  assert.equal(page.writes, 1);
+  assert.equal(page.options.fallbackAt, 90);
 });
 
 test('the model picker loads only the browsed provider and saves a fully qualified choice', async () => {

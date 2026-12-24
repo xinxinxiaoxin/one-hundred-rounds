@@ -69,7 +69,7 @@ function matchingState(state, history) {
 }
 
 function folded(history) {
-  history.fold ||= localFold(history.items, history.protocol);
+  history.fold ||= localFold(history.items, history.protocol, history.fallbackAt);
   return history.fold;
 }
 
@@ -78,7 +78,7 @@ function compactedState(history, summary, exhausted) {
   // Session-only turns can have no earlier reply to replace. In particular,
   // keep a Responses continuation's previous_response_id in this case.
   if (summary.cut && history.replies) {
-    state.compact = { ...summary, triggeredAt: Date.now(), trigger: exhausted ? 'provider-limit' : 'round-100' };
+    state.compact = { ...summary, triggeredAt: Date.now(), trigger: exhausted ? 'provider-limit' : `round-${history.fallbackAt}` };
   }
   return state;
 }
@@ -92,7 +92,7 @@ async function directSummary(history, ctx, state, model, deadline) {
     const timer = AbortSignal.timeout(Math.min(8000, timeout));
     const signal = ctx.signal ? AbortSignal.any([ctx.signal, timer]) : timer;
     try {
-      const work = summarize(history.body, ctx.protocol, state.compact, model, signal);
+      const work = summarize(history.body, ctx.protocol, state.compact, model, signal, history.fallbackAt);
       const result = await withinBudget(work, signal);
       if (result && (result.local || matchesSummary(history.items, result))) return result;
     } catch {
@@ -144,7 +144,9 @@ function prepareGroup(window, history, mark, options) {
     let requests = Math.max(patch.requests, reserved);
     if (member.exhausted || requests + 1 >= options.fallbackAt) {
       const ready = member.ready;
-      const summary = ready?.model === options.backupModel && matchesSummary(history.items, ready) ? ready : folded(history);
+      const usable = ready?.model === options.backupModel && (ready.fallbackAt ?? 100) === options.fallbackAt
+        && matchesSummary(history.items, ready);
+      const summary = usable ? ready : folded(history);
       member = compactedState(history, summary, member.exhausted);
       patch = patchFor(member, history);
       requests = patch.requests;
@@ -174,7 +176,10 @@ export async function onRequest(body, ctx) {
     const work = store.update(key, async window => {
       signal.throwIfAborted();
       const protocol = ctx.protocol;
-      const history = { body, protocol, items: itemsOf(body, protocol), replies: historyReplies(body, protocol), matches: new Map() };
+      const history = {
+        body, protocol, items: itemsOf(body, protocol), replies: historyReplies(body, protocol),
+        matches: new Map(), fallbackAt: options.fallbackAt,
+      };
       const mark = { key, native: compacting(body, ctx), providers: options.providers, roundLimit: options.roundLimit, patches: {}, context: 0, directProvider };
       if (protocol === 'chat' && window.chat) {
         for (const member of Object.values(window.providers)) {
@@ -208,24 +213,24 @@ function scheduleSummary(mark, state, provider, request, protocol, options) {
   const original = itemsOf(request, protocol);
   const current = groupSummaries.get(key);
   if (current) {
-    if (current.session === state.upstreamSession && current.model === model && matchesSummary(original, current.source)) return;
+    if (current.session === state.upstreamSession && current.model === model && current.fallbackAt === options.fallbackAt
+        && matchesSummary(original, current.source)) return;
     groupSummaries.delete(key);
     current.controller.abort();
   }
   if (!model || state.requests !== options.fallbackAt - 1 || !historyReplies(request, protocol)) return;
   const effective = state.compact ? applySummary(original, state.compact) : original;
-  const source = summaryPrefix(original, effective, protocol);
-  const job = { model, source, session: state.upstreamSession, controller: new AbortController() };
+  const source = summaryPrefix(original, effective, protocol, options.fallbackAt);
+  const job = { model, source, fallbackAt: options.fallbackAt, session: state.upstreamSession, controller: new AbortController() };
   groupSummaries.set(key, job);
   const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(8000)]);
-  summarize(request, protocol, state.compact, model, signal).then(summary => {
+  summarize(request, protocol, state.compact, model, signal, options.fallbackAt).then(summary => {
     if (signal.aborted || groupSummaries.get(key) !== job || !matchesSummary(original, summary)) return;
     return store.update(mark.key, latest => {
       const member = latest.providers[provider];
       if (signal.aborted || groupSummaries.get(key) !== job || member?.upstreamSession !== job.session || member.proposed) return;
-      // A native compaction can still arrive between requests 99 and 100.
       // Only an ordinary request may consume the prepared summary.
-      if (!summary.local) member.ready = summary;
+      if (!summary.local) member.ready = { ...summary, fallbackAt: options.fallbackAt };
     });
   }).catch(error => {
     if (!job.controller.signal.aborted) console.warn('one hundred rounds 路由组摘要不可用，将使用本地折叠。', error.code || error.name);

@@ -42,6 +42,55 @@ function route(body, ctx, provider = 'selected') {
   return { request, state };
 }
 
+test('custom timings apply to direct and group requests, including history-only recovery', async () => {
+  const timing = { providers: ['selected'], timingVersion: 1, roundLimit: 6, fallbackAt: 9 };
+  for (const protocol of ['responses', 'anthropic', 'chat']) {
+    const key = protocol === 'responses' ? 'input' : 'messages';
+    const usage = { responses: 'total_tokens', anthropic: 'input_tokens', chat: 'prompt_tokens' }[protocol];
+    for (const model of ['selected/model', 'group/rotation']) {
+      const ctx = { protocol, session: 'custom', kind: 'subagent', options: timing };
+      for (let round = 5; round <= 9; round++) {
+        const body = { model, [key]: history(round - 1) };
+        const marked = await hooks.onRequest(body, ctx);
+        const patch = marked[MARKER].patches.selected;
+        assert.equal(patch.compact?.trigger, round === 9 ? 'round-9' : undefined);
+        for (const request of [marked, body]) {
+          const routed = route(request, ctx);
+          const reply = { usage: { [usage]: 20 } };
+          middleware.onResponse(reply, { ...routed.state, status: 200 });
+          assert.equal(reply.usage[usage] > 20, round >= 6 && round < 9);
+          assert.equal(JSON.stringify(routed.request[key]).includes('Earlier conversation records'), round === 9);
+          if (request === marked) await hooks.onResponse(reply, { ...ctx, request, success: true });
+        }
+      }
+    }
+  }
+});
+
+test('adjusting thresholds keeps the running count and leaves space for more turns after a short fallback', async () => {
+  const ctx = { ...context('edit-timing'), options: { providers: ['selected'] } };
+  const send = turns => hooks.onRequest({ model: 'selected/model', input: history(turns) }, ctx);
+  const original = await send(60);
+  Object.assign(ctx.options, { timingVersion: 1, roundLimit: 62, fallbackAt: 64 });
+  const next = await send(60);
+  assert.equal(next[MARKER].requests, 62);
+  assert.equal(next[MARKER].patches.selected.session, original[MARKER].patches.selected.session);
+  Object.assign(ctx.options, { roundLimit: 4, fallbackAt: 6 });
+  const native = await hooks.onRequest({ model: 'selected/model', input: history(61) }, { ...ctx, path: '/compact' });
+  assert.equal(native[MARKER].patches.selected.compact, undefined);
+  for (const backupModel of ['', 'backup/model', 'restricted/model']) {
+    ctx.options.backupModel = backupModel;
+    const folded = (await send(70))[MARKER].patches.selected;
+    assert.equal(folded.compact.trigger, 'round-6');
+    assert.equal(Boolean(folded.compact.local), backupModel !== 'backup/model');
+    assert.ok(folded.requests < 4);
+    const continued = (await send(71))[MARKER].patches.selected;
+    assert.equal(continued.session, folded.session);
+    assert.equal(continued.requests, folded.requests + 1);
+    ctx.session += '-next';
+  }
+});
+
 test('canceled attempts 95 and 96 leave the original history and native signal available through 99', async () => {
   const ctx = { ...context('cancel'), options: { ...options, fallbackAt: 97, backupModel: '' } };
   const body = { model: 'selected/model', input: history(94) };

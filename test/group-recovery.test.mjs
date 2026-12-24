@@ -297,6 +297,27 @@ test('a summary prepared after 99 leaves native compaction intact and is reused 
   assert.equal(state.requests, request[MARKER].patches.chosen.requests);
 });
 
+test('groups prepare a backup just before the configured fallback and discard it if that round changes', async () => {
+  for (const changed of [false, true]) {
+    const ctx = context('custom-summary-' + changed);
+    Object.assign(ctx.options, { timingVersion: 1, roundLimit: 8, fallbackAt: 10 });
+    const start = summaries.length;
+    await delivered(ctx, await group(ctx, history(7)));
+    assert.equal(summaries.length, start);
+    const ninth = await group(ctx, history(8));
+    await delivered(ctx, ninth);
+    (await until(() => summaries[start])).finish();
+    await until(async () => (await stateOf(ninth[MARKER].key)).ready);
+    if (changed) ctx.options.fallbackAt = 15;
+    const next = await group(ctx, history(ctx.options.fallbackAt - 1));
+    const patch = next[MARKER].patches.chosen;
+    assert.equal(patch.compact.trigger, changed ? 'round-15' : 'round-10');
+    if (changed) assert.equal(patch.compact.local, true);
+    else assert.equal(patch.compact.text, 'Saved task');
+    assert.ok(patch.requests < ctx.options.roundLimit);
+  }
+});
+
 test('a rejected direct summary folds immediately and revised history gets its own summary', async () => {
   const ctx = context('changed-direct');
   const start = summaries.length;

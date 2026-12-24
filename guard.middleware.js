@@ -45,7 +45,7 @@ function historyGuard(body, ctx) {
   if (requests < options.roundLimit) return;
   const patches = {};
   if (requests >= options.fallbackAt) {
-    const cut = localCut(itemsOf(body, ctx.protocol));
+    const cut = localCut(itemsOf(body, ctx.protocol), options.fallbackAt);
     const remaining = historyReplies(body, ctx.protocol, cut) + 1;
     for (const id of options.providers) {
       // The middleware runtime lacks node:crypto. These are only cache window IDs.

@@ -31,7 +31,7 @@ h1, h2, p { margin: 0; }
 h1, h2 { font-weight: 600; line-height: 26px; }
 h1 { display: flex; align-items: center; gap: 9px; font-size: 16px; }
 h2 { font-size: 14px; }
-h2, .heading { margin: 0 1px 8px; }
+.heading { margin: 0 1px 8px; }
 .heading, .row, footer {
   display: flex;
   align-items: center;
@@ -53,7 +53,7 @@ strong { font-weight: 500; }
 }
 .hint { display: block; margin-top: 2px; }
 .caption, #catalog-error { margin: 7px 3px 0; }
-.value, #provider-count { font-variant-numeric: tabular-nums; white-space: nowrap; }
+#provider-count { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .truncate { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .segments { display: flex; flex: none; padding: 2px; border-radius: 7px; background: var(--control); }
@@ -130,35 +130,11 @@ input[type="checkbox"] { flex: none; width: 15px; height: 15px; margin: 0; accen
 #model-search, #model-count { grid-column: 1 / -1; }
 #model-count { margin: -4px 0 0; }
 .note { margin: 0; padding: 9px 14px; }
-#model-warning { color: var(--magpie-amber, #895109); }
-[data-theme="dark"] #model-warning { color: var(--magpie-amber, #f1bb67); }
+#model-warning, #timing-warning { color: var(--magpie-amber, #895109); }
+[data-theme="dark"] :is(#model-warning, #timing-warning) { color: var(--magpie-amber, #f1bb67); }
 
-.timeline { padding: 4px 14px; }
-.step { display: grid; grid-template-columns: 64px 1fr; align-items: baseline; gap: 24px; padding: 10px 0; border: 0; }
-.value { position: relative; font-size: 13px; font-weight: 600; }
-.value::after {
-  content: "";
-  position: absolute;
-  top: calc(50% - 4px);
-  right: -10px;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  box-shadow: 0 0 0 2px var(--card);
-  background: var(--accent);
-}
-.step:first-child .value::after { background: var(--card); outline: 1.5px solid var(--accent); outline-offset: -1.5px; }
-.step:first-child { position: relative; }
-.step:first-child::before {
-  content: "";
-  position: absolute;
-  left: 69.5px;
-  width: 1px;
-  height: 100%;
-  top: 19px;
-  background: var(--line);
-}
-button, input[type="search"], select {
+.round-field { display: flex; flex: none; gap: 7px; align-items: center; color: var(--muted); font-size: 12px; }
+button, input[type="search"], input[type="number"], select {
   color: inherit;
   background: var(--pane);
   font: inherit;
@@ -169,6 +145,18 @@ button, input[type="search"], select {
   padding: 3px 10px;
 }
 input[type="search"], select { width: 100%; min-width: 0; background: var(--control); height: 30px; border-color: transparent; }
+.round-field input {
+  width: 78px;
+  height: 30px;
+  padding-inline: 6px;
+  text-align: center;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  background: var(--control);
+  color: var(--fg);
+  border-color: transparent;
+}
+.round-field input[aria-invalid="true"] { border-color: var(--magpie-red, #b73137); }
 input::placeholder { color: var(--muted); opacity: 1; }
 input[type="search"] { caret-color: var(--accent); }
 button, select { cursor: pointer; }
@@ -183,7 +171,7 @@ footer:has(#save:enabled), footer:has(#status:not(:empty)) { position: sticky; b
 #save:hover:enabled { background: color-mix(in srgb, var(--accent) 90%, var(--fg)); }
 #save:active:enabled { background: color-mix(in srgb, var(--accent) 78%, var(--fg)); }
 #save:disabled { color: var(--muted); background: var(--control); opacity: 1; }
-#status[data-error="true"], #catalog-error { color: var(--magpie-red, #b73137); }
+#status[data-error="true"], #catalog-error, #timing-error { color: var(--magpie-red, #b73137); }
 :focus-visible, .segments input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
 summary:focus-visible { outline-offset: -3px; }
 .segments input:focus-visible, #providers input:focus-visible { outline: none; }
@@ -194,7 +182,9 @@ summary:focus-visible { outline-offset: -3px; }
   input[type="search"], select { height: 34px; font-size: 13px; }
   #model-picker .choice { max-width: 47%; }
   #providers label { min-height: 42px; }
-  .step { gap: 19px; }
+  .timing { flex-wrap: wrap; }
+  .timing > div { flex: 1 1 160px; }
+  .round-field { margin-left: auto; }
   .caption { text-wrap: balance; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -202,5 +192,5 @@ summary:focus-visible { outline-offset: -3px; }
 }
 @media (forced-colors: active) {
   .segments input:checked + span { outline: 1px solid Highlight; }
-  input[type="search"], select { border-color: ButtonText; }
+  input[type="search"], input[type="number"], select { border-color: ButtonText; }
 }
