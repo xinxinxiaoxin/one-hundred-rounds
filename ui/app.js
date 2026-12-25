@@ -15,6 +15,7 @@ const save = $('#save');
 const nativeInput = $('#round-limit');
 const fallbackInput = $('#fallback-at');
 const localInput = $('#local-at');
+const localSummary = $('#local-summary');
 const contextInput = $('#local-context-k');
 const resetTiming = $('#reset-timing');
 const resetLocal = $('#reset-local');
@@ -45,12 +46,17 @@ function timingOf(options) {
   return { ...defaults, roundLimit: Math.min(roundLimit, defaults.roundLimit), localAt, localContextK };
 }
 
+function summaryMode(options) {
+  return ['code', 'backup'].includes(options.localSummary) ? options.localSummary : 'current';
+}
+
 function displayThresholds() {
   const timing = timingOf(saved);
   nativeInput.value = String(timing.roundLimit);
   fallbackInput.value = String(timing.fallbackAt);
   localInput.value = String(timing.localAt);
   contextInput.value = String(timing.localContextK);
+  localSummary.value = summaryMode(saved);
   previewTiming();
 }
 
@@ -82,7 +88,7 @@ function previewTiming() {
   localInput.setAttribute('aria-invalid', String(invalidLocal));
   contextInput.setAttribute('aria-invalid', String(invalidContext));
   $('#local-warning').hidden = !localError.hidden || local <= 100;
-  resetLocal.disabled = local === defaults.localAt && contextK === defaults.localContextK;
+  resetLocal.disabled = local === defaults.localAt && contextK === defaults.localContextK && localSummary.value === 'current';
 }
 
 function timingChanges() {
@@ -102,7 +108,7 @@ function showStatus(text, error = false) {
 }
 
 function choicesChanged() {
-  return providerChanges.size > 0 || selectedModel !== (saved.backupModel || '');
+  return providerChanges.size > 0 || selectedModel !== (saved.backupModel || '') || localSummary.value !== summaryMode(saved);
 }
 
 function hasChanges() {
@@ -225,6 +231,16 @@ function renderProviders(picker) {
 }
 
 function modelPreview() {
+  const useBackup = localSummary.value === 'backup';
+  const help = $('#local-summary-help');
+  $('#local-summary-note').hidden = localSummary.value === 'code';
+  if (useBackup) {
+    help.textContent = selectedModel ? '将历史发给上方选定的 ' + selectedModel + '，每次摘要额外请求一次，可能计费。'
+      : '请先在上方「备用摘要模型」选择已启用的模型。';
+  } else {
+    help.textContent = localSummary.value === 'code' ? '按规则摘录原文，无需额外请求。'
+      : '由当前对话的模型生成交接摘要。每次摘要额外请求一次，可能计费。';
+  }
   const preview = $('#model-selection');
   const [provider, ...id] = selectedModel.split('/');
   const name = catalog?.providers.find(row => row.id === provider)?.name;
@@ -232,7 +248,7 @@ function modelPreview() {
   preview.textContent = name ? `${name} / ${modelName}` : selectedModel || '本地折叠';
   preview.title = selectedModel || preview.textContent;
   const warning = $('#model-warning');
-  warning.hidden = !catalog || !modelValidationError || (!nativePicker.count && selectedModel === saved.backupModel);
+  warning.hidden = !catalog || !modelValidationError || (!useBackup && !nativePicker.count && selectedModel === saved.backupModel);
   warning.textContent = warning.hidden ? '' : modelValidationError;
   $('#model-disclosure').hidden = !selectedModel;
   modelHelp.textContent = selectedModel ? '可接手直连模型的原生压缩。' : '本地折叠无需额外调用模型。';
@@ -410,7 +426,7 @@ async function loadCatalog({ confirmCurrent = false, saving = false, validateMod
     catalogError.hidden = true;
     applyCatalog(next);
     lockPickers(saving);
-    if (validateModel || nativePicker.count || selectedModel !== saved.backupModel) await checkSelectedModel(next, inactive);
+    if (validateModel || nativePicker.count || localSummary.value === 'backup' || selectedModel !== saved.backupModel) await checkSelectedModel(next, inactive);
     if (inactive.length) return `喜鹊已停用 ${inactive.join('、')}，已取消这些待选项。请检查剩余选择后保存。`;
   } catch (error) {
     applyCatalog(undefined);
@@ -464,6 +480,11 @@ backup.addEventListener('change', () => {
   edited();
 });
 enabled.addEventListener('change', edited);
+localSummary.addEventListener('change', () => {
+  previewTiming();
+  modelPreview();
+  edited();
+});
 $('#paused').addEventListener('change', edited);
 for (const input of [nativeInput, fallbackInput, localInput, contextInput]) {
   input.addEventListener('input', () => {
@@ -478,6 +499,8 @@ resetTiming.addEventListener('click', () => {
   edited();
 });
 resetLocal.addEventListener('click', () => {
+  localSummary.value = 'current';
+  modelPreview();
   localInput.value = String(defaults.localAt);
   contextInput.value = String(defaults.localContextK);
   previewTiming();
@@ -502,6 +525,7 @@ save.addEventListener('click', async () => {
   try {
     const changedEnabled = enabled.checked !== (saved.enabled !== false);
     const changedModel = selectedModel !== (saved.backupModel || '');
+    const changedSummary = localSummary.value !== summaryMode(saved);
     const timingEdits = timingChanges();
     const additions = new Set(providerChanges.values());
     additions.delete('');
@@ -516,19 +540,27 @@ save.addEventListener('click', async () => {
       if (changedEnabled) updated.enabled = enabled.checked;
       if (problem) return updated; // Retry a pause-only write without applying rejected edits.
       const modes = providerModes(current);
+      const method = changedSummary ? localSummary.value : summaryMode(current);
+      const enablingBackup = method === 'backup' && (changedSummary || changedModel || additions.has('localProviders') || (changedEnabled && enabled.checked));
       const enablingNative = additions.has(nativePicker.key) || (changedEnabled && enabled.checked && [...modes.values()].includes(nativePicker.key));
       // A second page may have changed the backup during the bridge cooldown.
-      if (enablingNative && !changedModel && selectedModel !== (current.backupModel || '')) {
+      if ((enablingNative || enablingBackup) && !changedModel && selectedModel !== (current.backupModel || '')) {
+        if (enablingBackup) {
+          problem = '其他页面修改了备用摘要模型，请重新打开页面核对。';
+          return;
+        }
         saved = { ...saved, backupModel: current.backupModel };
         restoreSavedModel();
       }
-      const needsValidModel = selectedModel && (changedModel || enablingNative);
-      if (!catalog && changedEnabled && choicesChanged()) {
+      const needsValidModel = selectedModel && (changedModel || enablingNative || enablingBackup);
+      if (enablingBackup && !selectedModel) {
+        problem = '请先选择上方的备用摘要模型，或改用当前模型。';
+      } else if (!catalog && changedEnabled && choicesChanged()) {
         problem = '目录暂不可用。';
       } else if ((!catalog && choicesChanged()) || additions.size || needsValidModel) {
         showStatus('正在核对已启用的供应商和模型…');
         problem = await loadCatalog({ confirmCurrent: true, saving: true, validateModel: needsValidModel });
-        if (!problem && needsValidModel && (changedModel || catalog.providers.some(row => modes.get(row.id) === nativePicker.key))) {
+        if (!problem && needsValidModel && (changedModel || enablingBackup || catalog.providers.some(row => modes.get(row.id) === nativePicker.key))) {
           problem = modelValidationError;
         }
       }
@@ -541,6 +573,7 @@ save.addEventListener('click', async () => {
         for (const [id, mode] of modes) updated[mode].push(id);
       }
       if (changedModel) updated.backupModel = selectedModel;
+      if (changedSummary) updated.localSummary = method;
       return updated;
     });
     if (!result) {

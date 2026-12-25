@@ -157,6 +157,8 @@ input[type="search"], select { width: 100%; min-width: 0; background: var(--cont
   border-color: transparent;
 }
 .round-field input[aria-invalid="true"] { border-color: var(--magpie-red, #b73137); }
+#local-summary { flex: none; width: 132px; margin-left: auto; }
+#local-summary-help { overflow-wrap: anywhere; }
 input::placeholder { color: var(--muted); opacity: 1; }
 input[type="search"] { caret-color: var(--accent); }
 button, select { cursor: pointer; }

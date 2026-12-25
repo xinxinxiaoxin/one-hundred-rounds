@@ -110,6 +110,10 @@ const upstream = http.createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       return res.end(chunks.map(event => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n');
     }
+    if (summary && body.instructions.includes('<handoff>')) {
+      sendResponse(res, body, '<handoff>保留此前决定，继续执行并向主会话报告验证结果。MODEL_HANDOFF_OK</handoff>', body.stream);
+      return;
+    }
     sendResponse(res, body, summary ? '任务仍在进行。已读取文件，保留待完成步骤。SUMMARY_OK' : 'OK', body.stream);
   } catch (error) { res.writeHead(500); res.end(error.message); }
 });
@@ -211,12 +215,13 @@ try {
   for (const dir of [config, testHome, env.LOCALAPPDATA, env.APPDATA]) await mkdir(dir, { recursive: true });
   await json(path.join(config, 'settings.json'), { sessionReads: { asked: true, all: false, agents: {} } });
   const groups = [
+    { id: 'localgroup', name: 'Local group', members: ['localonly/model'], routing: 'order', context: 250000 },
     { id: 'protected', name: 'Protected group', members: ['selected/model'], routing: 'order', context: 200000 },
     { id: 'mixed', name: 'Mixed group', members: ['selected/model', 'untouched/model'], routing: 'rotate', affinity: 'off', context: 200000 },
     { id: 'mixedchat', name: 'Mixed Chat group', members: ['chatselected/model', 'chatuntouched/model'], routing: 'rotate', affinity: 'off', context: 200000 },
   ];
   const providers = ['selected', 'untouched', 'backup', 'chatselected', 'chatuntouched', 'localonly'].map(id => {
-    const prefix = id.endsWith('untouched') ? '/untouched' : '';
+    const prefix = id === 'localonly' ? '/localonly' : id.endsWith('untouched') ? '/untouched' : '';
     const url = `http://127.0.0.1:${upstreamPort}${prefix}/v1`;
     return {
       id, name: id, key: 'fixture-only', responses: url, anthropic: url,
@@ -280,16 +285,34 @@ try {
   const under = largeLog(' hello'.repeat(244000));
   assert.equal((await ask('responses', localModel, under, largeWindow)).status, 200);
   const underKey = captures.at(-1).body.prompt_cache_key;
-  assert.doesNotMatch(JSON.stringify(captures.at(-1).body.input), /Local handoff/);
+  assert.doesNotMatch(JSON.stringify(captures.at(-1).body.input), /Local handoff|Model handoff/);
+  const beforeContext = captures.length;
   const over = largeLog(' x'.repeat(251000));
   assert.equal((await ask('responses', localModel, over, largeWindow)).status, 200);
   const foldedWindow = captures.at(-1).body;
   assert.notEqual(foldedWindow.prompt_cache_key, underKey);
-  assert.match(JSON.stringify(foldedWindow.input), /Local handoff.*omitted/s);
+  assert.equal(captures.length, beforeContext + 2);
+  const handoffRequest = captures[beforeContext];
+  assert.equal(handoffRequest.path, '/localonly/v1/responses');
+  assert.equal(handoffRequest.body.model, 'model');
+  assert.equal(handoffRequest.body.tools, undefined);
+  assert.ok(handoffRequest.body.input[0].content[0].text.includes('omitted'));
+  assert.match(JSON.stringify(foldedWindow.input), /Model handoff.*MODEL_HANDOFF_OK/s);
   assert.ok(JSON.stringify(foldedWindow.input).length < 150000);
   assert.equal((await ask('responses', localModel, [...over, ...inherited.slice(1, 3)], largeWindow)).status, 200);
   assert.equal(captures.at(-1).body.prompt_cache_key, foldedWindow.prompt_cache_key);
-  console.log('PASS 低轮次主会话 244K 放行，251K 发送前本地折叠，下一轮复用折叠后的窗口');
+  assert.equal(captures.length, beforeContext + 3);
+  console.log('PASS 主会话 244K 放行，251K 由当前模型生成一次交接摘要，下一轮复用');
+  const beforeGroup = captures.length;
+  await ask('responses', 'group/localgroup', inherited.slice(0, 61), 'model-group');
+  for (let attempt = 0; attempt < 80 && captures.length < beforeGroup + 2; attempt++) await delay(25);
+  assert.equal(captures.length, beforeGroup + 2, '路由组在确认实际成员后应预备一次摘要');
+  assert.equal(captures.at(-1).path, '/localonly/v1/responses');
+  assert.equal(captures.at(-1).body.model, 'model');
+  await delay(100);
+  await ask('responses', 'group/localgroup', inherited.slice(0, 63), 'model-group');
+  assert.match(JSON.stringify(captures.at(-1).body.input), /MODEL_HANDOFF_OK/);
+  console.log('PASS 路由组确认实际成员后，由该成员模型预备摘要并于第 32 轮应用');
   const original = await ask('responses', localModel, localHistory, localSession);
   assert.equal(original.status, 200);
   const prior = captures.length;
@@ -302,14 +325,17 @@ try {
   const nativeAsk = { role: 'user', content: 'You are performing a CONTEXT CHECKPOINT COMPACTION.' };
   const refused = await ask('responses', localModel, [...localHistory, nativeAsk], localSession, true);
   assert.equal(refused.status, 400);
+  summaryFailureStatus = 403;
   const resumed = await ask('responses', localModel, localHistory, localSession, true);
+  summaryFailureStatus = 0;
   assert.equal(resumed.status, 200);
   assert.equal(resumed.body.usage.total_tokens, 105);
-  assert.equal(captures.length, prior + 2);
+  assert.equal(captures.length, prior + 3);
+  assert.ok(captures[prior + 1].body.instructions.includes('<handoff>'));
   const handoff = captures.at(-1).body.input.find(item => item.content?.includes('[Local handoff'));
   assert.ok(handoff?.content.includes(batch), '128 条命令的原文丢失');
   assert.match(handoff.content, /omitted.*ERROR src\/worker.js:42 failed.*Process exited with code 17.*omitted/s);
-  console.log('PASS 仅本地模式在上游明确拒绝原生压缩后，下次普通请求提前折叠');
+  console.log('PASS 原生压缩被拒后，下次普通请求尝试模型摘要，403 后同次用摘录继续');
   // Exercise the limiter through a provider outside the plugin selection.
   for (let count = 1; count <= 101; count++) {
     const plain = await ask('responses', 'untouched/model', [{ role: 'user', content: 'control' }], 'limit-control');
@@ -497,13 +523,19 @@ try {
   const localV2 = process.env.ROUND_GUARD_CODEX_V2 === '1';
   if (process.env.ROUND_GUARD_CODEX === '1' || localV2) {
     const { runCodex } = await import('./codex-client.mjs');
-    const before = captures.length;
-    await runCodex({ directory, base, env, localV2, setHandler: handler => { clientHandler = handler; } });
-    if (localV2) {
-      const large = await mkdtemp(path.join(directory, 'large-parent-'));
-      await runCodex({ directory: large, base, env, localV2, largeParent: true, setHandler: handler => { clientHandler = handler; } });
+    for (const largeParent of localV2 ? [false, true] : [false]) {
+      const before = captures.length;
+      const work = largeParent ? await mkdtemp(path.join(directory, 'large-parent-')) : directory;
+      const folds = await runCodex({ directory: work, base, env, localV2, largeParent, setHandler: handler => { clientHandler = handler; } });
+      if (!localV2) continue;
+      const summaries = captures.slice(before).filter(row => row.body.instructions?.includes('Summarize this coding conversation'));
+      assert.equal(summaries.length, folds, 'V2 每次折叠应单独生成一次摘要');
+      for (const summary of summaries) {
+        assert.equal(summary.path, '/localonly/v1/responses');
+        assert.equal(summary.body.model, 'model');
+        assert.ok(summary.body.instructions.includes('<handoff>'));
+      }
     }
-    if (localV2) assert.ok(!captures.slice(before).some(row => row.body.instructions?.includes('Summarize this coding conversation')));
     clientHandler = undefined;
   }
   if (process.env.ROUND_GUARD_CLAUDE === '1') {

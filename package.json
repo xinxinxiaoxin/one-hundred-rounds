@@ -1,6 +1,6 @@
 {
   "name": "one-hundred-rounds",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "private": true,
   "type": "module",
   "main": "./index.mjs",
@@ -29,6 +29,7 @@
       "enabled": true,
       "providers": [],
       "localProviders": [],
+      "localSummary": "current",
       "localAt": 95,
       "localContextK": 245,
       "timingVersion": 1,

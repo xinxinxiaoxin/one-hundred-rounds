@@ -4,6 +4,7 @@ import { createStore, digest } from './lib/state.mjs';
 import { modelContext, summarize, matchesSummary, applySummary, summaryPrefix, localFold } from './lib/compact.mjs';
 import { detectRejection } from './lib/limit.mjs';
 import { contextFold } from './lib/tokens.mjs';
+import { modelHandoff } from './lib/handoff.mjs';
 
 const store = createStore();
 const groupSummaries = new Map();
@@ -59,7 +60,7 @@ function newSession() {
 
 function matchingState(state, history, policy) {
   if (!Number.isSafeInteger(state?.requests) || state.requests < 0) return newSession();
-  if (policy.localOnly) delete state.ready;
+  if (state.ready && Boolean(state.ready.local) !== Boolean(policy.localOnly)) delete state.ready;
   if ((!policy.localOnly || !policy.localContextK) && ['context-usage', 'context-limit'].includes(state.exhausted)) delete state.exhausted;
   const compact = state.compact;
   if (compact) {
@@ -71,6 +72,10 @@ function matchingState(state, history, policy) {
     if (policy.localOnly && state.compact && !compact.handoff) {
       const { prefix, cut, ignoreCacheHints, triggeredAt, trigger } = compact;
       state.compact = { prefix, cut, ignoreCacheHints, triggeredAt, trigger, local: true, handoff: true };
+    }
+    if (compact.local && compact.text && policy.localOnly && policy.localSummary === 'code') {
+      delete compact.text;
+      delete compact.model;
     }
   }
   state.upstreamSession ||= randomUUID();
@@ -101,25 +106,34 @@ function compactedState(history, summary, exhausted, policy) {
   return state;
 }
 
-async function directSummary(history, ctx, state, policy, deadline) {
-  const model = policy.backupModel;
+function handoffModel(policy, current) {
+  if (policy.localSummary === 'code') return '';
+  return policy.localSummary === 'backup' ? policy.localSummaryModel : current;
+}
+
+async function directSummary(history, ctx, state, policy, deadline, plan) {
+  const model = policy.localOnly ? handoffModel(policy, history.body.model) : policy.backupModel;
+  const fallback = plan || folded(history, policy);
+  if (!model || (!fallback.cut && !fallback.textLimit)) return fallback;
   // Leave time to fold and commit locally, including when the backup never replies.
   const remaining = deadline - Date.now();
   const timeout = remaining - Math.max(30, Math.min(1000, Math.ceil(remaining / 4)));
   const previouslyDenied = state.summaryModel === model && state.error?.startsWith('摘要失败 (403)');
   if (history.replies && !previouslyDenied && timeout > 0) {
-    const timer = AbortSignal.timeout(Math.min(8000, timeout));
+    const timer = AbortSignal.timeout(Math.min(policy.localOnly ? 24000 : 8000, timeout));
     const signal = ctx.signal ? AbortSignal.any([ctx.signal, timer]) : timer;
     try {
-      const work = summarize(history.body, ctx.protocol, state.compact, model, signal, policy.fallbackAt);
+      const work = policy.localOnly
+        ? modelHandoff(history.body, ctx.protocol, state.compact, fallback, policy, model, signal)
+        : summarize(history.body, ctx.protocol, state.compact, model, signal, policy.fallbackAt);
       const result = await withinBudget(work, signal);
       if (result && (result.local || matchesSummary(history.items, result))) return result;
     } catch {
       // A summary outage must not turn into an error on the user's task request.
-      console.warn('one hundred rounds 备用摘要不可用，已改用本地折叠。');
+      console.warn('one hundred rounds 模型摘要不可用，已改用本地摘录。');
     }
   }
-  return folded(history, policy);
+  return fallback;
 }
 
 async function prepareDirect(id, window, history, ctx, mark, options, deadline) {
@@ -134,9 +148,7 @@ async function prepareDirect(id, window, history, ctx, mark, options, deadline) 
     const due = state.exhausted || patch.requests + 1 >= options.fallbackAt;
     const plan = contextPlan(history, options, state, patch, due);
     if (due || plan) {
-      const summary = options.backupModel
-        ? await directSummary(history, ctx, state, options, deadline)
-        : plan || folded(history, options);
+      const summary = await directSummary(history, ctx, state, options, deadline, plan);
       state = compactedState(history, summary, state.exhausted, options);
       patch = patchFor(state, history, options);
     }
@@ -168,11 +180,21 @@ function prepareGroup(window, history, mark, options) {
     const plan = contextPlan(history, policy, member, patch, due);
     if (due || plan) {
       const ready = member.ready;
-      const usable = policy.backupModel && ready?.model === policy.backupModel && (ready.fallbackAt ?? 100) === policy.fallbackAt
+      const job = policy.localOnly && groupSummaries.get(mark.key + '/' + id);
+      const pending = job && !job.enrich && !plan && !member.exhausted && job.session === member.upstreamSession
+        && job.fallbackAt === policy.fallbackAt && job.method === policy.localSummary
+        && job.model === handoffModel(policy, job.model) && matchesSummary(history.items, job.source);
+      const expected = policy.localOnly ? handoffModel(policy, ready?.model) : policy.backupModel;
+      const usable = expected && ready?.model === expected && (ready.fallbackAt ?? 100) === policy.fallbackAt
+        && (!policy.localOnly || (!plan && !member.exhausted && ready.localSummary === policy.localSummary))
         && matchesSummary(history.items, ready);
-      const summary = usable ? ready : plan || folded(history, policy);
+      const prepared = member.summaryRequested === policy.fallbackAt;
+      const preparedFold = usable ? ready : pending && job.source;
+      const summary = preparedFold || plan || folded(history, policy);
       member = compactedState(history, summary, member.exhausted, policy);
       patch = patchFor(member, history, policy);
+      if (pending && !usable && patch.compact) job.rollover = member.upstreamSession;
+      if (policy.localOnly && !prepared && patch.compact && !patch.compact.text) patch.freshFold = true;
       requests = patch.requests;
     }
     if (member !== current) current.proposed = member;
@@ -234,30 +256,56 @@ export async function onRequest(body, ctx) {
 
 // Only a confirmed, successful group member may send history to the configured
 // backup. If its reply is late the next turn already has a local fallback.
-function scheduleSummary(mark, state, provider, request, protocol, options) {
+function scheduleSummary(mark, state, provider, request, protocol, options, actualModel) {
   const key = mark.key + '/' + provider;
-  const model = options.backupModel;
+  let currentModel = '';
+  if (typeof actualModel === 'string' && actualModel) {
+    currentModel = actualModel.startsWith(provider + '/') ? actualModel : provider + '/' + actualModel;
+  }
+  const model = options.localOnly ? handoffModel(options, currentModel) : options.backupModel;
   const original = itemsOf(request, protocol);
   const current = groupSummaries.get(key);
   if (current) {
-    if (current.session === state.upstreamSession && current.model === model && current.fallbackAt === options.fallbackAt
+    if ((current.session === state.upstreamSession || current.rollover === state.upstreamSession)
+        && current.model === model && current.fallbackAt === options.fallbackAt
         && matchesSummary(original, current.source)) return;
     groupSummaries.delete(key);
     current.controller.abort();
   }
-  if (!model || state.requests !== options.fallbackAt - 1 || !historyReplies(request, protocol)) return;
-  const effective = state.compact ? applySummary(original, state.compact) : original;
-  const source = summaryPrefix(original, effective, protocol, options.fallbackAt);
-  const job = { model, source, fallbackAt: options.fallbackAt, session: state.upstreamSession, controller: new AbortController() };
+  const enrich = options.localOnly && mark.patches[provider].freshFold;
+  if (!model || (!enrich && state.requests !== options.fallbackAt - 1) || !historyReplies(request, protocol)) return;
+  let source;
+  if (options.localOnly) {
+    source = enrich ? state.compact : localFold(original, protocol, options.fallbackAt);
+    if (!source || (!source.cut && !source.textLimit)) return;
+    if (!enrich) state.summaryRequested = options.fallbackAt;
+  } else {
+    const effective = state.compact ? applySummary(original, state.compact) : original;
+    source = summaryPrefix(original, effective, protocol, options.fallbackAt);
+  }
+  const job = {
+    model, source, enrich, method: options.localSummary, fallbackAt: options.fallbackAt,
+    session: state.upstreamSession, controller: new AbortController(),
+  };
   groupSummaries.set(key, job);
-  const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(8000)]);
-  summarize(request, protocol, state.compact, model, signal, options.fallbackAt).then(summary => {
+  const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(options.localOnly ? 24000 : 8000)]);
+  const work = options.localOnly
+    ? modelHandoff(request, protocol, enrich ? undefined : state.compact, source, options, model, signal)
+    : summarize(request, protocol, state.compact, model, signal, options.fallbackAt);
+  work.then(summary => {
     if (signal.aborted || groupSummaries.get(key) !== job || !matchesSummary(original, summary)) return;
     return store.update(mark.key, latest => {
       const member = latest.providers[provider];
-      if (signal.aborted || groupSummaries.get(key) !== job || member?.upstreamSession !== job.session || member.proposed) return;
-      // Only an ordinary request may consume the prepared summary.
-      if (!summary.local) member.ready = { ...summary, fallbackAt: options.fallbackAt };
+      if (signal.aborted || groupSummaries.get(key) !== job || !member || !summary.text) return;
+      if (enrich || job.rollover) {
+        const target = member.proposed || member;
+        if (target.upstreamSession === (job.rollover || job.session) && target.compact?.prefix === source.prefix && !target.compact.text) {
+          target.compact = { ...target.compact, model, text: summary.text };
+        }
+      }
+      if (!enrich && member.upstreamSession === job.session && (!member.proposed || job.rollover)) {
+        member.ready = { ...summary, fallbackAt: options.fallbackAt, localSummary: options.localSummary };
+      }
     });
   }).catch(error => {
     if (!job.controller.signal.aborted) console.warn('one hundred rounds 路由组摘要不可用，将使用本地折叠。', error.code || error.name);
@@ -315,7 +363,7 @@ export async function onResponse(reply, ctx) {
       if (mark.sequence <= (state.lastSequence || 0)) continue;
       state.lastSequence = mark.sequence;
       if (recovery) state.exhausted = recovery.trigger;
-      else if (ctx.protocol !== 'chat') scheduleSummary(mark, state, id, request, ctx.protocol, policyFor(options, id));
+      else if (ctx.protocol !== 'chat') scheduleSummary(mark, state, id, request, ctx.protocol, policyFor(options, id), reply?.usage?.[MARKER]?.model);
     }
   });
 }

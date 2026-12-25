@@ -90,7 +90,7 @@ supports_websockets = false
         assert.ok(text.includes('omitted') && text.length < 200000, 'Large history reached the upstream');
         if (isChild) assert.ok(text.includes('ROUNDGUARD_CHILD'), 'Fork assignment missing');
       }
-      if (isChild && text.includes('[Local handoff')) firstHandoff ??= steps + 1;
+      if (isChild && text.includes('MODEL_HANDOFF_OK')) firstHandoff ??= steps + 1;
       traffic.push({ key, count: body.input?.length, subagent: req.headers['x-openai-subagent'], metadata: body.client_metadata, session: req.headers.session_id, compact: text.includes('CONTEXT CHECKPOINT COMPACTION.') });
       if (compacting(body, { protocol: 'responses', path: req.url })) {
         assert.ok(!localV2, 'The local-only fixture rejects native compaction');
@@ -168,14 +168,17 @@ supports_websockets = false
   if (localV2) {
     assert.equal(compactions, 0);
     if (largeParent) {
+      assert.equal(firstHandoff, 1, 'V2 child did not use the model handoff on its first request');
       assert.equal(childKeys.size, 1);
+      assert.equal(parentKeys.size, 2);
       console.log('PASS Codex V2 子代理继承 253K 父历史，首请求折叠，连续执行两个工具并交回结果');
-      return;
+      return 2;
     }
-    assert.ok(firstHandoff && firstHandoff <= 32, 'V2 child missed local folding');
+    assert.ok(firstHandoff && firstHandoff <= 32, 'V2 child missed model handoff');
     assert.ok(childKeys.size >= 3, 'V2 child did not continue through multiple folds');
+    assert.equal(parentKeys.size, 1);
     console.log('PASS Codex V2 子代理完成 102 次工具续接并交回结果，首次本地交接轮次', firstHandoff, '独立子窗口数', childKeys.size);
-    return;
+    return childKeys.size - 1;
   }
   assert.ok(compactions > 0, '子代理没有进入原生压缩');
   if (process.env.ROUND_GUARD_EARLY_ERROR === '1') assert.ok(recoveredFromLimit, '提前达限后没有压缩恢复');

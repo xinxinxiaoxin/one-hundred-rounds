@@ -91,8 +91,8 @@
       </section>
       <section aria-labelledby="local-title">
         <div class="heading">
-          <h2 id="local-title">仅本地折叠</h2>
-          <button id="reset-local" type="button" title="恢复第 95 轮或上下文达到 245K 时折叠">恢复默认</button>
+          <h2 id="local-title">插件折叠</h2>
+          <button id="reset-local" type="button" title="恢复当前模型、95 轮和 245K">恢复默认</button>
         </div>
         <div class="list">
           <details id="local-provider-picker">
@@ -105,16 +105,27 @@
             </summary>
             <div class="drawer">
               <div class="tools">
-                <input id="local-provider-search" type="search" placeholder="搜索名称或 ID" aria-label="搜索仅本地折叠供应商" hidden>
+                <input id="local-provider-search" type="search" placeholder="搜索名称或 ID" aria-label="搜索插件折叠供应商" hidden>
               </div>
-              <div id="local-providers" class="providers" role="group" aria-label="仅本地折叠的供应商"></div>
+              <div id="local-providers" class="providers" role="group" aria-label="插件折叠的供应商"></div>
               <p id="local-provider-empty" class="empty hint" role="status" hidden></p>
             </div>
           </details>
           <div class="row timing">
             <div>
+              <strong><label for="local-summary">摘要方式</label></strong>
+              <p class="hint" id="local-summary-help" aria-live="polite"></p>
+            </div>
+            <select id="local-summary" aria-describedby="local-summary-help">
+              <option value="current">当前模型</option>
+              <option value="backup">备用摘要模型</option>
+              <option value="code">仅本地摘录</option>
+            </select>
+          </div>
+          <div class="row timing">
+            <div>
               <strong><label for="local-at">折叠轮次</label></strong>
-              <p class="hint" id="local-help">发送请求前直接折叠历史，跳过原生压缩提醒和备用摘要模型。</p>
+              <p class="hint" id="local-help">发送前整理旧历史，保留用户指令和最近的工具调用。适用于拒绝原生压缩的供应商。</p>
             </div>
             <span class="round-field">第<input id="local-at" type="number" inputmode="numeric" min="3" step="1" required aria-describedby="local-help local-error">轮</span>
           </div>
@@ -128,7 +139,8 @@
         </div>
         <p class="caption" id="local-error" role="alert" hidden>折叠轮次请填写从 3 开始的整数。</p>
         <p class="caption" id="local-warning" hidden>折叠晚于第 100 轮。有百轮限制的供应商可能先拒绝请求。</p>
-        <p class="caption">手动 /compact 或客户端自行压缩仍可能报错。若供应商明确回复不支持上下文压缩，插件会在同一窗口的下一次普通请求提前折叠。</p>
+        <p class="caption" id="local-summary-note">插件通过 Magpie 单独请求摘要。模型拒绝、超时或回复不完整时，自动用本地摘录继续。路由组需先确认实际成员，摘要未就绪时先用摘录。</p>
+        <p class="caption">手动 /compact 或客户端自行压缩仍可能报错。若供应商明确拒绝原生压缩，插件会在同一窗口的下一次普通请求提前折叠。</p>
       </section>
       <p class="caption">每次工具执行后继续请求模型算一轮。折叠后从保留的历史继续计数。若供应商提前报出百轮上限，同一窗口下次向该供应商重试时可提前兜底。</p>
       <footer>

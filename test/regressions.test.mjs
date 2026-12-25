@@ -23,7 +23,9 @@ globalThis.fetch = async (url, init) => {
   summaryCalls.push(body);
   if (body.model === 'restricted/model') return Response.json({ error: { message: 'client_not_allowed' } }, { status: 403 });
   if (summaryDelay) await delay(summaryDelay);
-  return Response.json({ output: [{ type: 'message', content: [{ type: 'output_text', text: 'Saved task summary.' }] }] });
+  const handoff = body.instructions.includes('<handoff>') && body.model !== 'incomplete/model';
+  const text = handoff ? '<handoff>Retain the earlier decision. Tests passed. Next: finish the worker report.</handoff>' : 'Saved task summary.';
+  return Response.json({ output: [{ type: 'message', content: [{ type: 'output_text', text }] }] });
 };
 after(() => { globalThis.fetch = realFetch; });
 
@@ -69,8 +71,8 @@ test('custom timings apply to direct and group requests, including history-only 
   }
 });
 
-test('local-only routes skip native reminders and backup work, including retries within a mixed group', async () => {
-  const timing = { ...options, timingVersion: 1, roundLimit: 4, fallbackAt: 6, localProviders: ['offline'], localAt: 8 };
+test('code-only routes skip native reminders and backup work, including retries within a mixed group', async () => {
+  const timing = { ...options, timingVersion: 1, roundLimit: 4, fallbackAt: 6, localProviders: ['offline'], localAt: 8, localSummary: 'code' };
   const before = summaryCalls.length;
   for (const protocol of ['responses', 'anthropic', 'chat']) {
     const key = protocol === 'responses' ? 'input' : 'messages';
@@ -105,6 +107,94 @@ test('local-only routes skip native reminders and backup work, including retries
     }
   }
   assert.equal(summaryCalls.length, before);
+});
+
+test('round 92 requests a single ordinary handoff from the current model and reuses it across retries', async () => {
+  for (const protocol of ['responses', 'anthropic', 'chat']) {
+    const ctx = { ...context('round92'), protocol, options: { ...options, localProviders: ['local'], localAt: 92 } };
+    const field = protocol === 'responses' ? 'input' : 'messages';
+    const body = { model: 'local/worker-v2', [field]: history(90) };
+    const before = summaryCalls.length;
+    const previous = await hooks.onRequest(body, ctx);
+    assert.equal(previous[MARKER].patches.local.requests, 91);
+    assert.equal(summaryCalls.length, before);
+    body[field] = history(91);
+    body[field].splice(1, 0, { role: 'developer', content: 'Keep the rules' });
+    body[field][2].content = 'Step 0 --token secret_value';
+    body[field][4].content = 'ERROR build.js:17 failed. Process exited with code 2.';
+    const [first, retry] = await Promise.all([hooks.onRequest(body, ctx), hooks.onRequest(body, ctx)]);
+    const delivered = route(first, ctx, 'local').request;
+    assert.deepEqual(route(retry, ctx, 'local').request, delivered);
+    assert.equal(summaryCalls.length, before + 1);
+    const summary = summaryCalls.at(-1);
+    assert.equal(summary.model, body.model);
+    assert.equal(summary.tools, undefined);
+    assert.equal(summary.previous_response_id, undefined);
+    assert.equal(compacting(summary, { protocol: 'responses' }), false);
+    assert.match(summary.input[0].content[0].text, /Step 0/);
+    assert.doesNotMatch(summary.input[0].content[0].text, /secret_value|Step 90/);
+    assert.match(JSON.stringify(delivered[field]), /Keep the rules.*Model handoff.*earlier decision.*Step 90/s);
+    assert.match(JSON.stringify(delivered[field]), /Selected original records.*ERROR build.js:17 failed.*code 2/s);
+    assert.deepEqual(delivered[field].slice(-2), body[field].slice(-2));
+    assert.equal(first[MARKER].patches.local.compact.trigger, 'round-92');
+    assert.equal(delivered.model, body.model);
+    const extended = body[field].concat(history(91).slice(1));
+    await hooks.onRequest({ ...body, [field]: extended }, ctx);
+    assert.equal(summaryCalls.length, before + 2);
+    assert.match(summaryCalls.at(-1).input[0].content[0].text, /earlier decision/);
+  }
+});
+
+test('a large second fold retains the previous model handoff and redacts structured tool secrets', async () => {
+  const ctx = { ...context('long-second-fold'), protocol: 'anthropic', options: { localProviders: ['local'], localAt: 8, localContextK: 12 } };
+  const messages = history(7);
+  messages[1].content = [{ type: 'tool_use', id: 'login', name: 'login', input: { password: 'hidden-secret' } }];
+  messages[2].content = [{ type: 'tool_result', tool_use_id: 'login', content: 'logged in' }];
+  const body = { model: 'local/model', messages };
+  const first = await hooks.onRequest(body, ctx);
+  assert.ok(first[MARKER].patches.local.compact.text);
+  const original = summaryCalls.at(-1).input[0].content[0].text;
+  messages.push({ role: 'assistant', content: ' log'.repeat(20000) }, { role: 'user', content: 'Continue.' });
+  const second = await hooks.onRequest(body, ctx);
+  assert.equal(second[MARKER].patches.local.compact.trigger, 'context-12k');
+  const request = summaryCalls.at(-1);
+  assert.match(request.input[0].content[0].text, /earlier decision.*omitted/s);
+  assert.ok(contextTokens(request, request.input, countTokens) + request.max_output_tokens < 12000);
+  assert.doesNotMatch(original, /hidden-secret/);
+});
+
+test('an incomplete model handoff and a slow current model leave the task usable without duplicate billing', async () => {
+  for (const model of ['incomplete/model', 'local/model']) {
+    const ctx = { ...context('slow-local'), options: { localProviders: ['local', 'incomplete'], gatewayTimeoutMs: 180 } };
+    const before = summaryCalls.length;
+    const input = history(94);
+    const provider = model.split('/')[0];
+    summaryDelay = provider === 'local' ? 200 : 0;
+    try {
+      const request = await hooks.onRequest({ model, input }, ctx);
+      const first = route(request, ctx, provider).request;
+      assert.match(JSON.stringify(first.input), /Local handoff.*Step 0/s);
+      if (summaryDelay) await delay(summaryDelay);
+      const retry = await hooks.onRequest({ model, input }, ctx);
+      assert.deepEqual(route(retry, ctx, provider).request, first);
+      assert.equal(summaryCalls.length, before + 1);
+    } finally { summaryDelay = 0; }
+  }
+});
+
+test('only explicit backup mode sends handoffs to the configured backup and failures retain original evidence', async () => {
+  for (const backupModel of ['backup/model', 'restricted/model', 'incomplete/model']) {
+    const ctx = { ...context('backup-' + backupModel), options: { ...options, localProviders: ['local'], localSummary: 'backup', backupModel } };
+    const body = { model: 'local/model', input: history(94) };
+    const before = summaryCalls.length;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const delivered = route(await hooks.onRequest(body, ctx), ctx, 'local').request;
+      assert.equal(delivered.model, body.model);
+      assert.equal(summaryCalls.at(-1).model, backupModel);
+      assert.match(JSON.stringify(delivered.input), backupModel === 'backup/model' ? /Model handoff.*earlier decision/s : /Local handoff.*Step 0/s);
+    }
+    assert.equal(summaryCalls.length, before + 1);
+  }
 });
 
 test('V2 siblings sharing inherited history use distinct local windows when only nested turn metadata survives', async () => {
@@ -161,13 +251,21 @@ test('a single recent output can cross 245K without breaking its active calls or
     { type: 'function_call', name: 'log', call_id: 'log', arguments: '{}' },
     { type: 'function_call_output', call_id: 'log', output: ' go'.repeat(125000) + ' ERROR src/file.js:17 keep this ' + ' go'.repeat(125000) },
   ] };
+  const before = summaryCalls.length;
   const marked = await hooks.onRequest(body, ctx);
   const first = marked[MARKER].patches.local;
   assert.equal(first.compact.trigger, 'context-245k');
+  assert.equal(first.compact.model, body.model);
+  assert.equal(summaryCalls.length, before + 1);
+  const summary = summaryCalls.at(-1);
+  assert.ok(contextTokens(summary, summary.input, countTokens) + summary.max_output_tokens < 245000);
+  assert.ok(summary.input[0].content[0].text.includes('ERROR src/file.js:17 keep this'));
   const delivered = route(marked, ctx, 'local').request.input;
-  assert.deepEqual(delivered.slice(0, 3), body.input.slice(0, 3));
-  assert.equal(delivered[3].call_id, 'log');
-  assert.match(delivered[3].output, /omitted.*ERROR src\/file.js:17 keep this.*omitted/s);
+  assert.deepEqual(delivered[0], body.input[0]);
+  assert.match(delivered[1].content, /Model handoff/);
+  assert.deepEqual(delivered.slice(2, 4), body.input.slice(1, 3));
+  assert.equal(delivered[4].call_id, 'log');
+  assert.match(delivered[4].output, /omitted.*ERROR src\/file.js:17 keep this.*omitted/s);
   assert.ok(contextTokens(body, delivered, countTokens) < 245000);
   const nextResult = { type: 'function_call_output', call_id: 'pending', output: ' task'.repeat(20000) };
   const next = await hooks.onRequest({ ...body, input: [...body.input, nextResult] }, ctx);
@@ -192,9 +290,10 @@ test('local context pressure works without counters and keeps Claude and Chat to
     const body = { model: 'local/model', messages: [{ role: 'user', content: 'Task' }, ...messages] };
     for (const source of [body, await hooks.onRequest(body, ctx)]) {
       const delivered = route(source, ctx, 'local').request.messages;
-      assert.deepEqual(delivered[1], messages[0]);
-      assert.match(JSON.stringify(delivered[2]), /run.*omitted/s);
-      if (protocol === 'anthropic') assert.deepEqual(delivered[2].content[1], messages[1].content[1]);
+      if (source !== body) assert.match(delivered[1].content, /Model handoff/);
+      assert.deepEqual(delivered.at(-2), messages[0]);
+      assert.match(JSON.stringify(delivered.at(-1)), /run.*omitted/s);
+      if (protocol === 'anthropic') assert.deepEqual(delivered.at(-1).content[1], messages[1].content[1]);
       assert.ok(contextTokens(body, delivered, countTokens) < 10000);
     }
   }
@@ -216,7 +315,7 @@ test('an observed context limit or real usage overrides a low estimate only for 
 });
 
 test('a pinned V2 batch counts new requests without rotating on every interleaved result', async () => {
-  const ctx = { ...context('pinned'), kind: 'subagent', options: { localProviders: ['local'], localAt: 8 } };
+  const ctx = { ...context('pinned'), kind: 'subagent', options: { localProviders: ['local'], localAt: 8, localSummary: 'code' } };
   for (const model of ['local/model', 'group/rotation']) {
     const input = [
       { role: 'user', content: 'Initial assignment' },

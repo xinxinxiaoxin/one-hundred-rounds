@@ -224,6 +224,30 @@ test('group continuations with no visible replies preserve the previous response
   assert.equal(summaries.length, start);
 });
 
+test('a pending confirmed model can finish a group handoff after rollover without another call', async () => {
+  const ctx = context('current-group');
+  Object.assign(ctx.options, { localProviders: ['chosen'], localAt: 92 });
+  const start = summaries.length;
+  const confirm = request => hooks.onResponse({ usage: { [MARKER]: { provider: 'chosen', model: 'worker' } } }, { ...ctx, request, success: true });
+  const earlier = await group(ctx, history(90));
+  await confirm(earlier);
+  const task = await until(() => summaries[start]);
+  assert.equal(task.body.model, 'chosen/worker');
+  const rollover = await group(ctx, history(91));
+  const { key, patches } = rollover[MARKER];
+  assert.equal(patches.chosen.compact.local, true);
+  assert.equal(patches.chosen.compact.text, undefined);
+  await confirm(rollover);
+  task.finish('<handoff>Verified the app. Report results to the parent.</handoff>');
+  await until(async () => (await stateOf(key)).compact?.text);
+  const continued = await group(ctx, history(92));
+  const next = continued[MARKER].patches.chosen;
+  assert.match(next.compact.text, /Report results/);
+  assert.equal(next.session, patches.chosen.session);
+  assert.equal(next.requests, patches.chosen.requests + 1);
+  assert.equal(summaries.length, start + 1);
+});
+
 test('pending group summaries never delay the local fallback or restore a retired session', async () => {
   const ctx = context('pending-group');
   const start = summaries.length;

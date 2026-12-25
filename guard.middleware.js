@@ -138,6 +138,7 @@ function signal(message, ctx) {
   if (!usage) return;
   if (mark.sequence && ctx.protocol !== 'chat' && !(ctx.protocol === 'anthropic' && ctx.stream)) {
     usage[MARKER] = { provider: ctx.state.provider.id };
+    if (ctx.state.localOnly) usage[MARKER].model = ctx.state.provider.model;
   }
   if (!remind) return;
   // The signal remains usable for callable models omitted from the model catalog.

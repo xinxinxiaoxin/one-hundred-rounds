@@ -281,6 +281,34 @@ test('local timing is validated and reset independently of native timing', async
   assert.deepEqual(page.options.providers, []);
 });
 
+test('plugin folding defaults to current even with a saved backup and keeps the custom timing', async () => {
+  const page = await settings('saved/model', undefined, { providers: [], localProviders: ['existing'], localAt: 92 });
+  assert.equal(page.element('#local-summary').value, 'current');
+  assert.match(page.element('#local-summary-help').textContent, /额外请求一次/);
+  await page.element('#local-summary').change('backup');
+  assert.match(page.element('#local-summary-help').textContent, /saved\/model/);
+  await page.save();
+  assert.equal(page.options.localSummary, 'backup');
+  assert.equal(page.options.localAt, 92);
+  assert.equal(page.options.localContextK, 245);
+  const reopened = await settings('saved/model', undefined, page.options);
+  assert.equal(reopened.element('#local-summary').value, 'backup');
+  await reopened.element('#local-summary').change('code');
+  await reopened.save();
+  assert.equal(reopened.options.localSummary, 'code');
+  reopened.element('#reset-local').listeners.click();
+  await reopened.save();
+  assert.equal(reopened.options.localSummary, 'current');
+  assert.equal(reopened.options.backupModel, 'saved/model');
+  for (const id of ['', 'disabled/model']) {
+    const unavailable = await settings(id, undefined, { providers: [], localProviders: ['existing'] });
+    await unavailable.element('#local-summary').change('backup');
+    await unavailable.save();
+    assert.equal(unavailable.options.localSummary, undefined);
+    assert.match(unavailable.element('#status').textContent, /未保存/);
+  }
+});
+
 test('the local context threshold defaults to 245K and can be adjusted, disabled and reset', async () => {
   const page = await settings('', undefined, { localProviders: ['new'], localAt: 67 });
   const field = page.element('#local-context-k');
