@@ -102,8 +102,8 @@ async function settings(backupModel = 'saved/model', unavailableProvider, savedO
     active, element, modelReads, catalogReads,
     visibility: visible => onVisibility(visible),
     onNextWrite: change => { concurrentWrite = change; },
-    openProviders() {
-      const picker = element('#provider-picker');
+    openProviders(prefix = '') {
+      const picker = element('#' + prefix + 'provider-picker');
       if (picker.open) {
         picker.open = false;
         picker.listeners.toggle();
@@ -113,6 +113,9 @@ async function settings(backupModel = 'saved/model', unavailableProvider, savedO
     },
     chooseProvider(id, checked = true) {
       return element('#providers').listeners.change({ target: { value: id, checked } });
+    },
+    chooseLocal(id, checked = true) {
+      return element('#local-providers').listeners.change({ target: { value: id, checked } });
     },
     openModels() {
       const picker = element('#model-picker');
@@ -212,6 +215,89 @@ test('a save retry merges only edited timing fields and rejects a conflicting pa
   assert.match(page.status, /轮次.*冲突/);
   assert.equal(page.writes, 1);
   assert.equal(page.options.fallbackAt, 90);
+});
+
+test('a provider can move between modes, reopen as local only and resume with an inactive backup', async () => {
+  const page = await settings('disabled/model');
+  assert.equal(page.element('#local-at').value, '95');
+  assert.equal(page.element('#local-providers').children.length, 0);
+  page.openProviders();
+  page.openProviders('local-');
+  const checked = id => page.element(id).children.filter(label => label.children[0].checked).map(label => label.children[0].value);
+  page.chooseLocal('existing');
+  assert.deepEqual(checked('#providers'), []);
+  assert.deepEqual(checked('#local-providers'), ['existing']);
+  assert.equal(page.element('#model-warning').hidden, true);
+  page.chooseProvider('existing');
+  assert.deepEqual(checked('#local-providers'), []);
+  assert.equal(page.element('#save').disabled, true);
+  page.chooseLocal('existing');
+  page.element('#local-at').input(17);
+  await page.refresh();
+  await page.save();
+  assert.deepEqual(page.options.providers, []);
+  assert.deepEqual(page.options.localProviders, ['existing']);
+  assert.equal(page.options.localAt, 17);
+  assert.equal(page.options.backupModel, 'disabled/model');
+  const reopened = await settings('', undefined, page.options);
+  assert.equal(reopened.element('#local-at').value, '17');
+  assert.equal(reopened.element('#local-provider-selection').textContent, 'existing');
+  assert.match(reopened.element('#switch-hint').textContent, /子代理/);
+  await reopened.pause();
+  await reopened.save();
+  reopened.element('#enabled').checked = true;
+  await reopened.save();
+  assert.equal(reopened.options.enabled, true);
+  assert.deepEqual(reopened.modelReads, []);
+  reopened.chooseLocal('existing', false);
+  await reopened.save();
+  assert.deepEqual(reopened.options.localProviders, []);
+});
+
+test('local timing is validated and reset independently of native timing', async () => {
+  const page = await settings('', undefined, { providers: [], localAt: 2 });
+  assert.equal(page.element('#local-at').value, '95');
+  page.chooseLocal('new');
+  for (const invalid of ['', 2, 6.4]) {
+    page.element('#local-at').input(invalid);
+    assert.equal(page.element('#local-error').hidden, false);
+    assert.equal(page.element('#save').disabled, true);
+    await page.save();
+  }
+  assert.equal(page.writes, 0);
+  page.element('#local-at').input(120);
+  assert.equal(page.element('#local-warning').hidden, false);
+  page.element('#round-limit').input(9);
+  page.element('#reset-timing').listeners.click();
+  assert.equal(page.element('#local-at').value, '120');
+  page.element('#round-limit').input(8);
+  page.element('#reset-local').listeners.click();
+  assert.equal(page.element('#local-at').value, '95');
+  page.element('#local-at').input(3);
+  await page.save();
+  assert.equal(page.options.roundLimit, 8);
+  assert.equal(page.options.localAt, 3);
+  assert.deepEqual(page.options.localProviders, ['new']);
+  assert.deepEqual(page.options.providers, []);
+});
+
+test('local edits merge with concurrent timing and provider edits without creating duplicate selections', async () => {
+  const page = await settings('');
+  page.chooseLocal('new');
+  page.onNextWrite({ localAt: 21, providers: ['existing', 'new', 'saved'], localProviders: ['other'] });
+  await page.save();
+  assert.deepEqual(page.options.providers, ['existing', 'saved']);
+  assert.deepEqual(page.options.localProviders.sort(), ['new', 'other']);
+  assert.equal(page.element('#local-at').value, '21');
+  page.chooseProvider('other');
+  page.element('#local-at').input(44);
+  page.onNextWrite({ timingVersion: 1, roundLimit: 11, fallbackAt: 12 });
+  await page.save();
+  assert.deepEqual(page.options.providers, ['existing', 'saved', 'other']);
+  assert.deepEqual(page.options.localProviders, ['new']);
+  assert.equal(page.options.roundLimit, 11);
+  assert.equal(page.options.fallbackAt, 12);
+  assert.equal(page.options.localAt, 44);
 });
 
 test('the model picker loads only the browsed provider and saves a fully qualified choice', async () => {

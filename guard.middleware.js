@@ -1,4 +1,4 @@
-import { MARKER, markerFrom, compacting, isRoundLimit, CODEX_COMPACT, CLAUDE_COMPACT, optionsOf, handles, directProviderOf, historyReplies, itemsOf } from './lib/policy.js';
+import { MARKER, markerFrom, compacting, isRoundLimit, CODEX_COMPACT, CLAUDE_COMPACT, optionsOf, policyFor, handles, directProviderOf, historyReplies, itemsOf } from './lib/policy.js';
 import { applySummary, localCut } from './lib/history.js';
 
 function visitLastUserText(body, protocol, visit) {
@@ -42,21 +42,25 @@ function historyGuard(body, ctx) {
   const options = optionsOf(ctx.options);
   if (!handles(body, ctx, options) || compacting(body, ctx)) return;
   const requests = historyReplies(body, ctx.protocol) + 1;
-  if (requests < options.roundLimit) return;
+  if (requests < options.roundLimit && (!options.localProviders.length || requests < options.localAt)) return;
   const patches = {};
-  if (requests >= options.fallbackAt) {
-    const cut = localCut(itemsOf(body, ctx.protocol), options.fallbackAt);
-    const remaining = historyReplies(body, ctx.protocol, cut) + 1;
-    for (const id of options.providers) {
-      // The middleware runtime lacks node:crypto. These are only cache window IDs.
-      const session = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, letter => {
-        const digit = Math.floor(Math.random() * 16);
-        return (letter === 'x' ? digit : (digit & 3) | 8).toString(16);
-      });
-      patches[id] = { session, requests: remaining, compact: cut ? { local: true, cut } : undefined };
+  const folds = new Map();
+  for (const id of options.providers) {
+    const policy = policyFor(options, id);
+    if (requests < policy.fallbackAt) continue;
+    if (!folds.has(policy.fallbackAt)) {
+      const cut = localCut(itemsOf(body, ctx.protocol), policy.fallbackAt);
+      folds.set(policy.fallbackAt, { cut, remaining: historyReplies(body, ctx.protocol, cut) + 1 });
     }
+    const { cut, remaining } = folds.get(policy.fallbackAt);
+    const session = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, letter => {
+      const digit = Math.floor(Math.random() * 16);
+      return (letter === 'x' ? digit : (digit & 3) | 8).toString(16);
+    });
+    const compact = cut && remaining < requests ? { local: true, cut, handoff: policy.localOnly } : undefined;
+    patches[id] = { session, requests: remaining, compact };
   }
-  return { providers: options.providers, roundLimit: options.roundLimit, requests, patches };
+  return { providers: options.providers, localProviders: options.localProviders, roundLimit: options.roundLimit, requests, patches };
 }
 
 export function onRequest(body, ctx) {
@@ -87,6 +91,7 @@ export function onProvider(body, ctx) {
   if (!mark) return;
   const selected = mark.providers.includes(ctx.provider.id);
   ctx.state.active = !mark.native && selected;
+  ctx.state.localOnly = mark.localProviders?.includes(ctx.provider.id);
   ctx.state.provider = ctx.provider;
   ctx.state.patch = mark.patches[ctx.provider.id];
   if (mark.native) {
@@ -104,7 +109,7 @@ export function onProvider(body, ctx) {
   });
   if (selected) {
     changed = applyPatch(body, ctx.protocol, ctx.state.patch) || changed;
-    if (ctx.protocol === 'chat' && body.stream) {
+    if (ctx.protocol === 'chat' && body.stream && !ctx.state.localOnly) {
       body.stream_options = { ...body.stream_options, include_usage: true };
       changed = true;
     }
@@ -117,7 +122,8 @@ function signal(message, ctx) {
   if (!ctx.state.active || !message) return;
   const patch = ctx.state.patch;
   const requests = patch?.requests || mark.requests;
-  if (requests >= mark.roundLimit && !message.usage) {
+  const remind = !ctx.state.localOnly && requests >= mark.roundLimit;
+  if (remind && !message.usage) {
     message.usage = ctx.protocol === 'chat'
       ? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
       : { input_tokens: 0, output_tokens: 0 };
@@ -127,7 +133,7 @@ function signal(message, ctx) {
   if (mark.sequence && ctx.protocol !== 'chat' && !(ctx.protocol === 'anthropic' && ctx.stream)) {
     usage[MARKER] = { provider: ctx.state.provider.id };
   }
-  if (requests < mark.roundLimit) return;
+  if (!remind) return;
   // The signal remains usable for callable models omitted from the model catalog.
   const context = mark.context || 10000000;
   if (ctx.protocol === 'chat') {
@@ -138,7 +144,7 @@ function signal(message, ctx) {
 }
 
 function translateError(error, ctx) {
-  if (!ctx.state.active || !['anthropic', 'chat'].includes(ctx.protocol) || ctx.status === 429 || !isRoundLimit(error)) return false;
+  if (!ctx.state.active || ctx.state.localOnly || !['anthropic', 'chat'].includes(ctx.protocol) || ctx.status === 429 || !isRoundLimit(error)) return false;
   error.message = 'prompt is too long: this conversation reached its request limit; compact the conversation before continuing';
   error.type = 'invalid_request_error';
   error.code = 'context_length_exceeded';

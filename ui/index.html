@@ -28,23 +28,46 @@
               <label><input type="radio" name="protection" id="enabled"><span>开启</span></label>
             </div>
           </div>
+        </div>
+        <p id="catalog-error" role="alert" hidden></p>
+        <p class="caption">每家供应商的所有对话模型共用一种模式。勾选另一种模式会自动切换。混合路由组只保护勾选的供应商。</p>
+      </section>
+      <section aria-labelledby="compact-title">
+        <div class="heading">
+          <h2 id="compact-title">原生优先</h2>
+          <button id="reset-timing" type="button" title="恢复第 95 轮提醒、第 100 轮兜底">恢复默认</button>
+        </div>
+        <div class="list">
           <details id="provider-picker">
             <summary class="row">
               <span class="description">
-                <strong>保护的供应商</strong>
+                <strong>供应商</strong>
                 <span id="provider-selection" class="hint truncate">正在读取已启用的供应商…</span>
               </span>
               <span class="choice"><span id="provider-count" aria-live="polite"></span></span>
             </summary>
             <div class="drawer">
               <div class="tools">
-                <input id="provider-search" type="search" placeholder="搜索名称或 ID" aria-label="搜索供应商" hidden>
-                <p class="hint">勾选后，该供应商当前和以后启用的对话模型都受保护。</p>
+                <input id="provider-search" type="search" placeholder="搜索名称或 ID" aria-label="搜索原生优先供应商" hidden>
               </div>
-              <div id="providers" role="group" aria-label="已启用的供应商"></div>
+              <div id="providers" class="providers" role="group" aria-label="原生优先的供应商"></div>
               <p id="provider-empty" class="empty hint" role="status" hidden></p>
             </div>
           </details>
+          <div class="row timing">
+            <div>
+              <strong><label for="round-limit">原生压缩提醒</label></strong>
+              <p class="hint" id="round-help">每次成功回复后提醒客户端，由客户端决定何时压缩。</p>
+            </div>
+            <span class="round-field">第<input id="round-limit" type="number" inputmode="numeric" min="2" step="1" required aria-describedby="round-help timing-error">轮</span>
+          </div>
+          <div class="row timing">
+            <div>
+              <strong><label for="fallback-at" id="fallback-title">本地折叠兜底</label></strong>
+              <p class="hint" id="fallback-help">如果还在原窗口，保留指令、助手回复和近期工具记录，摘取较早的长记录。</p>
+            </div>
+            <span class="round-field">第<input id="fallback-at" type="number" inputmode="numeric" min="3" step="1" required aria-describedby="fallback-help timing-error">轮</span>
+          </div>
           <details id="model-picker">
             <summary class="row">
               <span class="description">
@@ -63,34 +86,44 @@
           <p id="model-warning" class="note" aria-live="polite" hidden></p>
           <p id="model-disclosure" class="note hint" hidden>所选模型会收到待压缩的会话内容，可能产生费用。Chat 路由组按整组估算轮次，仅在本地折叠。其他路由组可在兜底前一轮成功后预先生成摘要。</p>
         </div>
-        <p id="catalog-error" role="alert" hidden></p>
-        <p class="caption">支持 Codex、Claude 和反重力。混合路由组只保护勾选的供应商。</p>
-      </section>
-      <section aria-labelledby="compact-title">
-        <div class="heading">
-          <h2 id="compact-title">压缩时机</h2>
-          <button id="reset-timing" type="button" title="恢复第 95 轮提醒、第 100 轮兜底">恢复默认</button>
-        </div>
-        <div class="list">
-          <div class="row timing">
-            <div>
-              <strong><label for="round-limit">原生压缩提醒</label></strong>
-              <p class="hint" id="round-help">每次成功回复后提醒客户端，由客户端决定何时压缩。</p>
-            </div>
-            <span class="round-field">第<input id="round-limit" type="number" inputmode="numeric" min="2" step="1" required aria-describedby="round-help timing-error">轮</span>
-          </div>
-          <div class="row timing">
-            <div>
-              <strong><label for="fallback-at" id="fallback-title">本地折叠兜底</label></strong>
-              <p class="hint" id="fallback-help">如果还在原窗口，保留指令、助手回复和近期工具记录，摘取较早的长记录。</p>
-            </div>
-            <span class="round-field">第<input id="fallback-at" type="number" inputmode="numeric" min="3" step="1" required aria-describedby="fallback-help timing-error">轮</span>
-          </div>
-        </div>
         <p class="caption" id="timing-error" role="alert" hidden></p>
         <p class="caption" id="timing-warning" hidden>兜底晚于第 100 轮。有百轮限制的供应商可能先拒绝请求。</p>
-        <p class="caption">轮次适用于所有已选供应商。工具续接也算一轮，压缩后从保留的历史继续计数。若供应商提前报出百轮上限，同一窗口下次向该供应商重试时可提前兜底。</p>
       </section>
+      <section aria-labelledby="local-title">
+        <div class="heading">
+          <h2 id="local-title">仅本地折叠</h2>
+          <button id="reset-local" type="button" title="恢复第 95 轮本地折叠">恢复默认</button>
+        </div>
+        <div class="list">
+          <details id="local-provider-picker">
+            <summary class="row">
+              <span class="description">
+                <strong>供应商</strong>
+                <span id="local-provider-selection" class="hint truncate">正在读取已启用的供应商…</span>
+              </span>
+              <span class="choice"><span id="local-provider-count" aria-live="polite"></span></span>
+            </summary>
+            <div class="drawer">
+              <div class="tools">
+                <input id="local-provider-search" type="search" placeholder="搜索名称或 ID" aria-label="搜索仅本地折叠供应商" hidden>
+              </div>
+              <div id="local-providers" class="providers" role="group" aria-label="仅本地折叠的供应商"></div>
+              <p id="local-provider-empty" class="empty hint" role="status" hidden></p>
+            </div>
+          </details>
+          <div class="row timing">
+            <div>
+              <strong><label for="local-at">折叠轮次</label></strong>
+              <p class="hint" id="local-help">发送请求前直接折叠历史，跳过原生压缩提醒和备用摘要模型。</p>
+            </div>
+            <span class="round-field">第<input id="local-at" type="number" inputmode="numeric" min="3" step="1" required aria-describedby="local-help local-error">轮</span>
+          </div>
+        </div>
+        <p class="caption" id="local-error" role="alert" hidden>折叠轮次请填写从 3 开始的整数。</p>
+        <p class="caption" id="local-warning" hidden>折叠晚于第 100 轮。有百轮限制的供应商可能先拒绝请求。</p>
+        <p class="caption">手动 /compact 或客户端自行压缩仍可能报错。若供应商明确回复不支持上下文压缩，插件会在同一窗口的下一次普通请求提前折叠。</p>
+      </section>
+      <p class="caption">每次工具执行后继续请求模型算一轮。折叠后从保留的历史继续计数。若供应商提前报出百轮上限，同一窗口下次向该供应商重试时可提前兜底。</p>
       <footer>
         <p id="status" role="status" aria-live="polite"></p>
         <button id="save" type="button" disabled>保存设置</button>

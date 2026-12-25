@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { MARKER, CODEX_COMPACT, compacting, historyReplies, windowIdentity, hookWaitMs } from '../lib/policy.js';
 import * as middleware from '../guard.middleware.js';
 import { modelContext, summaryPrefix, matchesSummary } from '../lib/compact.mjs';
-import { limitedProvider } from '../lib/limit.mjs';
+import { detectRejection } from '../lib/limit.mjs';
 
 process.env.XDG_CONFIG_HOME = await mkdtemp(join(tmpdir(), 'one-hundred-regressions-'));
 const hooks = await import('../counter.hooks.js');
@@ -64,6 +64,129 @@ test('custom timings apply to direct and group requests, including history-only 
         }
       }
     }
+  }
+});
+
+test('local-only routes skip native reminders and backup work, including retries within a mixed group', async () => {
+  const timing = { ...options, timingVersion: 1, roundLimit: 4, fallbackAt: 6, localProviders: ['offline'], localAt: 8 };
+  const before = summaryCalls.length;
+  for (const protocol of ['responses', 'anthropic', 'chat']) {
+    const key = protocol === 'responses' ? 'input' : 'messages';
+    const usage = { responses: 'total_tokens', anthropic: 'input_tokens', chat: 'prompt_tokens' }[protocol];
+    for (const model of ['offline/model', 'group/rotation']) {
+      const ctx = { protocol, session: 'local-only', options: timing };
+      for (let round = 5; round <= 9; round++) {
+        const body = { model, [key]: history(round - 1), stream: true };
+        const marked = await hooks.onRequest(body, ctx);
+        const patch = marked[MARKER].patches.offline;
+        assert.equal(patch.compact?.trigger, round >= 8 ? 'round-8' : undefined);
+        for (const request of [marked, body]) {
+          const local = route(request, ctx, 'offline');
+          const reply = { usage: { [usage]: 42 } };
+          middleware.onResponse(reply, { ...local.state, status: 200 });
+          assert.equal(reply.usage[usage], 42);
+          assert.equal(local.request.stream_options, undefined);
+          assert.equal(JSON.stringify(local.request[key]).includes('[Local handoff'), round >= 8);
+          if (model === 'group/rotation') {
+            const native = route(request, ctx);
+            const response = { usage: { [usage]: 42 } };
+            middleware.onResponse(response, { ...native.state, status: 200 });
+            const nativeCount = request[MARKER]?.patches.selected.requests;
+            const reminded = nativeCount === undefined ? round === 5 : nativeCount >= timing.roundLimit;
+            assert.equal(response.usage[usage] > 42, reminded, protocol + ' round ' + round);
+            assert.equal(JSON.stringify(native.request[key]).includes('Earlier conversation records'), round >= 6);
+            assert.deepEqual(route(request, ctx, 'unselected').request, body);
+          }
+          if (request === marked) await hooks.onResponse(reply, { ...ctx, request, success: true });
+        }
+      }
+    }
+  }
+  assert.equal(summaryCalls.length, before);
+});
+
+test('V2 siblings sharing inherited history use distinct local windows when only nested turn metadata survives', async () => {
+  const ctx = { ...context('same-root'), kind: 'subagent', options: { localProviders: ['local'], localAt: 4 } };
+  const send = (thread, attempt) => hooks.onRequest({
+    model: 'local/model', input: history(1), client_metadata: {
+      'x-codex-turn-metadata': JSON.stringify({ thread_id: thread, window_id: thread + ':0', turn_id: attempt, request_kind: 'turn' }),
+    },
+  }, ctx).then(request => request[MARKER].patches.local);
+  const [first, sibling] = await Promise.all([send('worker', 1), send('sibling', 1)]);
+  assert.notEqual(first.session, sibling.session);
+  assert.equal((await send('worker', 2)).session, first.session);
+  const folded = await send('worker', 3);
+  assert.equal(folded.compact.trigger, 'round-4');
+  assert.notEqual(folded.session, first.session);
+  assert.equal((await send('sibling', 2)).session, sibling.session);
+});
+
+test('a pinned V2 batch counts new requests without rotating on every interleaved result', async () => {
+  const ctx = { ...context('pinned'), kind: 'subagent', options: { localProviders: ['local'], localAt: 8 } };
+  for (const model of ['local/model', 'group/rotation']) {
+    const input = [
+      { role: 'user', content: 'Initial assignment' },
+      { type: 'function_call', name: 'run', call_id: 'pending', arguments: '{}' },
+      { type: 'agent_message', author: '/root', recipient: '/root/job', content: [{ type: 'input_text', text: 'Message Type: MESSAGE' }] },
+    ];
+    function appendResult(index) {
+      const call_id = 'call-' + index;
+      input.push({ type: 'function_call', name: 'read', call_id, arguments: '{}' },
+        { type: 'function_call_output', call_id, output: 'done' });
+    }
+    for (let index = 0; index < 120; index++) appendResult(index);
+    let session;
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      appendResult(120 + attempt);
+      const body = { model, input, previous_response_id: 'previous' };
+      const marked = await hooks.onRequest(body, ctx);
+      const patch = marked[MARKER].patches.local;
+      session ??= patch.session;
+      assert.equal(patch.session, session);
+      assert.equal(patch.requests, attempt);
+      for (const source of [marked, body]) {
+        const { request } = route(source, ctx, 'local');
+        assert.equal(request.previous_response_id, 'previous');
+        assert.deepEqual(request.input, input);
+      }
+      const reply = { usage: { [MARKER]: { provider: 'local' } } };
+      await hooks.onResponse(reply, { ...ctx, request: marked, success: true });
+    }
+    input.push({ type: 'function_call_output', call_id: 'pending', output: 'completed pending command' }, ...history(5));
+    const finished = await hooks.onRequest({ model, input }, ctx);
+    const folded = route(finished, ctx, 'local').request;
+    assert.notEqual(folded.prompt_cache_key, session);
+    assert.match(JSON.stringify(folded.input), /Local handoff.*completed pending command/s);
+  }
+});
+
+test('changing to local mode rebuilds a saved model summary from original records and keeps native calls on the requested route', async () => {
+  const ctx = { ...context('switch-local'), options: { ...options, timingVersion: 1, roundLimit: 4, fallbackAt: 6 } };
+  const body = { model: 'selected/model', input: history(12) };
+  const previous = await hooks.onRequest(body, ctx);
+  assert.equal(previous[MARKER].patches.selected.compact.model, options.backupModel);
+  const before = summaryCalls.length;
+  ctx.options.localProviders = ['selected'];
+  const next = await hooks.onRequest(body, ctx);
+  const records = JSON.stringify(route(next, ctx).request.input);
+  assert.match(records, /Local handoff.*Step 0/s);
+  assert.doesNotMatch(records, /Saved task summary/);
+  const native = await hooks.onRequest({ ...body, input: [...body.input, { role: 'user', content: CODEX_COMPACT }] }, ctx);
+  assert.equal(route(native, ctx).request.model, body.model);
+  assert.equal(summaryCalls.length, before);
+  ctx.options = { localProviders: [] };
+  assert.equal(await hooks.onRequest(body, ctx), undefined);
+});
+
+test('an unsupported compaction error triggers early handoff only on a matching local-only native request', async () => {
+  const refusal = { error: { message: '本站不支持上下文压缩，请直接新开一个会话继续' } };
+  const body = { model: 'selected/model', input: history(15) };
+  for (const [local, native] of [[true, true], [true, false], [false, true]]) {
+    const ctx = { ...context('unsupported-' + local + native), options: local ? { localProviders: ['selected'] } : options };
+    const request = await hooks.onRequest(body, { ...ctx, path: native ? '/v1/responses/compact' : '/v1/responses' });
+    await hooks.onResponse(refusal, { ...ctx, request, success: false });
+    const after = await hooks.onRequest(body, ctx);
+    assert.equal(after[MARKER].patches.selected.compact?.trigger, local && native ? 'native-rejected' : undefined);
   }
 });
 
@@ -142,6 +265,22 @@ test('an early rejection affects only the matching member and window, even after
   }
 });
 
+test('native refusal wording and conversation limits keep distinct local handoff causes', async () => {
+  const body = { model: 'selected/model', input: history(7) };
+  for (const [message, trigger] of [
+    ['This provider does not support context compaction', 'native-rejected'],
+    ['Unsupported context compaction', 'native-rejected'],
+    ['This session has reached the limit of 100 requests.', 'provider-limit'],
+    ['Unsupported tool', undefined],
+  ]) {
+    const ctx = { ...context('refused-' + message), options: { localProviders: ['selected'] } };
+    const request = await hooks.onRequest(body, { ...ctx, path: '/v1/responses/compact' });
+    await hooks.onResponse({ error: { message } }, { ...ctx, request, success: false });
+    const after = await hooks.onRequest(body, ctx);
+    assert.equal(after[MARKER].patches.selected.compact?.trigger, trigger);
+  }
+});
+
 test('usage lookup distinguishes a stream failure from stale, unrelated and overlapping failures', async () => {
   const dir = join(process.env.XDG_CONFIG_HOME, 'magpie');
   await mkdir(dir, { recursive: true });
@@ -156,13 +295,17 @@ test('usage lookup distinguishes a stream failure from stale, unrelated and over
   const lookup = async (...results) => {
     const lines = [...unrelated, ...results].map(result => JSON.stringify(result));
     await writeFile(join(dir, 'usage.jsonl'), lines.join('\n') + '\n');
-    return limitedProvider(null, ctx, {});
+    return detectRejection(null, ctx, {});
   };
-  assert.equal(await lookup(row), 'selected');
+  assert.deepEqual(await lookup(row), { provider: 'selected', trigger: 'provider-limit' });
+  const rounded = { ...row, t: new Date(now - 1).toISOString(), ms: 3 };
+  assert.deepEqual(await lookup(rounded), { provider: 'selected', trigger: 'provider-limit' });
+  assert.equal(await lookup({ ...rounded, t: new Date(now - 2).toISOString() }), undefined);
   const native = { native: true, directProvider: 'selected', backupModel: 'backup/model' };
-  assert.equal(await limitedProvider({ error: { message: row.err } }, ctx, native), undefined);
+  assert.equal(await detectRejection({ error: { message: row.err } }, ctx, native), undefined);
   const timeout = { ...row, status: 524, err: 'A timeout occurred' };
   assert.equal(await lookup(timeout), undefined);
+  assert.equal(await lookup(rounded, timeout), undefined);
   assert.equal(await lookup(row, timeout), undefined);
 });
 

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { MARKER, optionsOf, handles, directProviderOf, hookWaitMs, compacting, historyReplies, windowIdentity, itemsOf, markerFrom } from './lib/policy.js';
+import { MARKER, optionsOf, policyFor, handles, directProviderOf, hookWaitMs, compacting, historyReplies, windowIdentity, itemsOf, markerFrom } from './lib/policy.js';
 import { createStore, digest } from './lib/state.mjs';
 import { modelContext, summarize, matchesSummary, applySummary, summaryPrefix, localFold } from './lib/compact.mjs';
-import { limitedProvider } from './lib/limit.mjs';
+import { detectRejection } from './lib/limit.mjs';
 
 const store = createStore();
 const groupSummaries = new Map();
@@ -39,14 +39,16 @@ function contextFor(model, deadline, signal) {
 
 // Only the cut and optional summary cross into Magpie's middleware. Large tool
 // outputs and images stay in the original request until a provider is selected.
-function patchFor(state, history) {
+function patchFor(state, history, policy) {
   const compact = state.compact;
   const { body, protocol, replies } = history;
   const remaining = compact ? historyReplies(body, protocol, compact.cut) : replies;
+  const pinnedBatch = policy.localOnly && compact && remaining + 1 >= policy.fallbackAt
+    && folded(history, policy).cut === compact.cut;
   return {
-    requests: Math.max(state.requests, remaining),
+    requests: pinnedBatch ? state.requests : Math.max(state.requests, remaining),
     session: state.upstreamSession,
-    compact,
+    compact: compact?.local && remaining === replies ? undefined : compact,
   };
 }
 
@@ -54,36 +56,46 @@ function newSession() {
   return { requests: 0, upstreamSession: randomUUID() };
 }
 
-function matchingState(state, history) {
+function matchingState(state, history, policy) {
   if (!Number.isSafeInteger(state?.requests) || state.requests < 0) return newSession();
+  if (policy.localOnly) delete state.ready;
   const compact = state.compact;
   if (compact) {
     const key = compact.prefix + '/' + compact.cut + (compact.local ? '/local' : '/summary');
     if (!history.matches.has(key)) history.matches.set(key, matchesSummary(history.items, compact));
     if (!history.matches.get(key)) return newSession();
     // Re-evaluate the full client history for a local cut saved under the old 97 rule.
-    if (compact.local && !compact.trigger) delete state.compact;
+    if (compact.local && !compact.trigger && !compact.handoff) delete state.compact;
+    if (policy.localOnly && state.compact && !compact.handoff) {
+      const { prefix, cut, ignoreCacheHints, triggeredAt, trigger } = compact;
+      state.compact = { prefix, cut, ignoreCacheHints, triggeredAt, trigger, local: true, handoff: true };
+    }
   }
   state.upstreamSession ||= randomUUID();
   return state;
 }
 
-function folded(history) {
-  history.fold ||= localFold(history.items, history.protocol, history.fallbackAt);
-  return history.fold;
+function folded(history, policy) {
+  if (!history.folds.has(policy.fallbackAt)) {
+    history.folds.set(policy.fallbackAt, localFold(history.items, history.protocol, policy.fallbackAt));
+  }
+  return history.folds.get(policy.fallbackAt);
 }
 
-function compactedState(history, summary, exhausted) {
+function compactedState(history, summary, exhausted, policy) {
   const state = newSession();
   // Session-only turns can have no earlier reply to replace. In particular,
   // keep a Responses continuation's previous_response_id in this case.
-  if (summary.cut && history.replies) {
-    state.compact = { ...summary, triggeredAt: Date.now(), trigger: exhausted ? 'provider-limit' : `round-${history.fallbackAt}` };
+  if (history.replies && (summary.cut || policy.localOnly)) {
+    const trigger = exhausted === true ? 'provider-limit' : exhausted || `round-${policy.fallbackAt}`;
+    state.compact = { ...summary, triggeredAt: Date.now(), trigger };
+    if (policy.localOnly) state.compact.handoff = true;
   }
   return state;
 }
 
-async function directSummary(history, ctx, state, model, deadline) {
+async function directSummary(history, ctx, state, policy, deadline) {
+  const model = policy.backupModel;
   // Leave time to fold and commit locally, including when the backup never replies.
   const remaining = deadline - Date.now();
   const timeout = remaining - Math.max(30, Math.min(1000, Math.ceil(remaining / 4)));
@@ -92,7 +104,7 @@ async function directSummary(history, ctx, state, model, deadline) {
     const timer = AbortSignal.timeout(Math.min(8000, timeout));
     const signal = ctx.signal ? AbortSignal.any([ctx.signal, timer]) : timer;
     try {
-      const work = summarize(history.body, ctx.protocol, state.compact, model, signal, history.fallbackAt);
+      const work = summarize(history.body, ctx.protocol, state.compact, model, signal, policy.fallbackAt);
       const result = await withinBudget(work, signal);
       if (result && (result.local || matchesSummary(history.items, result))) return result;
     } catch {
@@ -100,12 +112,12 @@ async function directSummary(history, ctx, state, model, deadline) {
       console.warn('one hundred rounds 备用摘要不可用，已改用本地折叠。');
     }
   }
-  return folded(history);
+  return folded(history, policy);
 }
 
 async function prepareDirect(id, window, history, ctx, mark, options, deadline) {
-  let state = matchingState(window.providers[id], history);
-  let patch = patchFor(state, history);
+  let state = matchingState(window.providers[id], history, options);
+  let patch = patchFor(state, history, options);
   if (mark.native) {
     if (state.exhausted) patch.session = randomUUID();
     if (options.backupModel && (state.exhausted || patch.requests >= options.roundLimit)) {
@@ -114,10 +126,10 @@ async function prepareDirect(id, window, history, ctx, mark, options, deadline) 
   } else {
     if (state.exhausted || patch.requests + 1 >= options.fallbackAt) {
       const summary = options.backupModel
-        ? await directSummary(history, ctx, state, options.backupModel, deadline)
-        : folded(history);
-      state = compactedState(history, summary, state.exhausted);
-      patch = patchFor(state, history);
+        ? await directSummary(history, ctx, state, options, deadline)
+        : folded(history, options);
+      state = compactedState(history, summary, state.exhausted, options);
+      patch = patchFor(state, history, options);
     }
     state.requests = ++patch.requests;
   }
@@ -130,9 +142,10 @@ function prepareGroup(window, history, mark, options) {
   window.requests = Number.isSafeInteger(window.requests) ? window.requests + 1 : 1;
   mark.sequence = window.requests;
   for (const id of options.providers) {
+    const policy = policyFor(options, id);
     const current = window.providers[id] ||= newSession();
-    let member = matchingState(current.proposed || current, history);
-    let patch = patchFor(member, history);
+    let member = matchingState(current.proposed || current, history, policy);
+    let patch = patchFor(member, history, policy);
     if (mark.native) {
       if (member.exhausted) patch.session = randomUUID();
       mark.patches[id] = patch;
@@ -142,13 +155,13 @@ function prepareGroup(window, history, mark, options) {
     // Older versions saved only the confirmed and pending counts separately.
     const reserved = member.reservedRequests ?? (member.requests + (member.pending || 0));
     let requests = Math.max(patch.requests, reserved);
-    if (member.exhausted || requests + 1 >= options.fallbackAt) {
+    if (member.exhausted || requests + 1 >= policy.fallbackAt) {
       const ready = member.ready;
-      const usable = ready?.model === options.backupModel && (ready.fallbackAt ?? 100) === options.fallbackAt
+      const usable = policy.backupModel && ready?.model === policy.backupModel && (ready.fallbackAt ?? 100) === policy.fallbackAt
         && matchesSummary(history.items, ready);
-      const summary = usable ? ready : folded(history);
-      member = compactedState(history, summary, member.exhausted);
-      patch = patchFor(member, history);
+      const summary = usable ? ready : folded(history, policy);
+      member = compactedState(history, summary, member.exhausted, policy);
+      patch = patchFor(member, history, policy);
       requests = patch.requests;
     }
     if (member !== current) current.proposed = member;
@@ -178,9 +191,12 @@ export async function onRequest(body, ctx) {
       const protocol = ctx.protocol;
       const history = {
         body, protocol, items: itemsOf(body, protocol), replies: historyReplies(body, protocol),
-        matches: new Map(), fallbackAt: options.fallbackAt,
+        matches: new Map(), folds: new Map(),
       };
-      const mark = { key, native: compacting(body, ctx), providers: options.providers, roundLimit: options.roundLimit, patches: {}, context: 0, directProvider };
+      const mark = {
+        key, native: compacting(body, ctx), providers: options.providers, localProviders: options.localProviders,
+        roundLimit: options.roundLimit, patches: {}, context: 0, directProvider,
+      };
       if (protocol === 'chat' && window.chat) {
         for (const member of Object.values(window.providers)) {
           member.requests = window.chat.requests;
@@ -188,9 +204,9 @@ export async function onRequest(body, ctx) {
         }
         delete window.chat;
       }
-      if (directProvider) await prepareDirect(directProvider, window, history, ctx, mark, options, deadline);
+      if (directProvider) await prepareDirect(directProvider, window, history, ctx, mark, policyFor(options, directProvider), deadline);
       else prepareGroup(window, history, mark, options);
-      if (!mark.native && Object.values(mark.patches).some(patch => patch.requests >= options.roundLimit)) {
+      if (!mark.native && Object.entries(mark.patches).some(([id, patch]) => !options.localProviders.includes(id) && patch.requests >= options.roundLimit)) {
         mark.context = await contextFor(body.model, deadline, signal);
       }
       signal.throwIfAborted();
@@ -249,16 +265,17 @@ export async function onResponse(reply, ctx) {
   const reported = reply?.usage?.[MARKER]?.provider;
   if (!failed && (mark.native || mark.directProvider || !options.providers.includes(reported))) return;
   // Queue before reading the ledger so an immediate retry observes this result.
-  const rejection = failed && limitedProvider(reply, ctx, mark);
+  const rejection = failed && detectRejection(reply, ctx, mark);
   await store.update(mark.key, async window => {
-    const provider = failed ? await rejection : reported;
+    const recovery = await rejection;
+    const provider = failed ? recovery?.provider : reported;
     if (!options.providers.includes(provider) || !Object.hasOwn(mark.patches, provider)) return;
     for (const [id, patch] of Object.entries(mark.patches)) {
       const current = window.providers[id];
       const state = current?.upstreamSession === patch.session ? current : current?.proposed;
       if (state?.upstreamSession !== patch.session) continue;
       if (mark.native || mark.directProvider) {
-        if (id === provider && failed && state.requests <= patch.requests) state.exhausted = true;
+        if (id === provider && recovery && state.requests <= patch.requests) state.exhausted = recovery.trigger;
         continue;
       }
       if (!state.pending) continue;
@@ -276,8 +293,8 @@ export async function onResponse(reply, ctx) {
       state.requests = Math.max(state.requests + 1, patch.confirmed);
       if (mark.sequence <= (state.lastSequence || 0)) continue;
       state.lastSequence = mark.sequence;
-      if (failed) state.exhausted = true;
-      else if (ctx.protocol !== 'chat') scheduleSummary(mark, state, id, request, ctx.protocol, options);
+      if (recovery) state.exhausted = recovery.trigger;
+      else if (ctx.protocol !== 'chat') scheduleSummary(mark, state, id, request, ctx.protocol, policyFor(options, id));
     }
   });
 }

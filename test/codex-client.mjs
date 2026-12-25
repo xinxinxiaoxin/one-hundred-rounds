@@ -31,7 +31,7 @@ function reply(res, body, output) {
 
 const message = text => ({ id: `msg_${randomUUID()}`, type: 'message', role: 'assistant', status: 'completed', phase: 'final_answer', content: [{ type: 'output_text', text, annotations: [] }] });
 
-export async function runCodex({ directory, base, env, setHandler }) {
+export async function runCodex({ directory, base, env, setHandler, localV2 = false }) {
   const clientHome = path.join(directory, 'codex-home');
   const temp = path.join(directory, 'codex-temp');
   const work = path.join(directory, 'client-work');
@@ -41,12 +41,14 @@ export async function runCodex({ directory, base, env, setHandler }) {
   const tile = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAAlSURBVChTfcixDQAADMIw/n+aziRSBy9O0v4UpCAFKUhBClKsA0NXf4GI4kbyAAAAAElFTkSuQmCC', 'base64');
   const imagePaths = Array.from({ length: 102 }, (_, i) => path.join(work, `tile-${i + 1}.png`));
   await Promise.all(imagePaths.map(file => writeFile(file, tile)));
-  await writeFile(path.join(clientHome, 'config.toml'), `model = "selected/model"
+  await writeFile(path.join(clientHome, 'config.toml'), `model = "${localV2 ? 'localonly' : 'selected'}/model"
 model_provider = "fixture"
 approval_policy = "never"
 sandbox_mode = "read-only"
 model_context_window = 200000
 model_auto_compact_token_limit = 190000
+[features]
+multi_agent_v2 = ${localV2}
 [model_providers.fixture]
 name = "Fixture"
 base_url = "${base}/v1"
@@ -57,6 +59,7 @@ supports_websockets = false
   let spawned = false;
   let steps = 0;
   let compactions = 0;
+  let firstHandoff;
   let childDone = false;
   let parentReceived = false;
   const expectedImages = new Set();
@@ -81,8 +84,10 @@ supports_websockets = false
       }
       if (!traffic.length) await writeFile(path.join(directory, 'codex-tools.json'), JSON.stringify(tools, null, 2));
       const isChild = Boolean(req.headers['x-openai-subagent']);
+      if (isChild && text.includes('[Local handoff')) firstHandoff ??= steps + 1;
       traffic.push({ key, count: body.input?.length, subagent: req.headers['x-openai-subagent'], metadata: body.client_metadata, session: req.headers.session_id, compact: text.includes('CONTEXT CHECKPOINT COMPACTION.') });
       if (compacting(body, { protocol: 'responses', path: req.url })) {
+        assert.ok(!localV2, 'The local-only fixture rejects native compaction');
         compactions++;
         if (limitSent && steps === 35) recoveredFromLimit = true;
         reply(res, body, [message('Continue ROUNDGUARD_CHILD. Completed previous image reads. Keep reading the fixture image until the final result arrives.')]);
@@ -94,7 +99,9 @@ supports_websockets = false
         const spawnTool = tools.find(tool => /(^|__)spawn_agent$/.test(tool.name));
         if (!spawnTool) await writeFile(path.join(directory, 'codex-tools.json'), JSON.stringify(tools, null, 2));
         spawned = true;
-        reply(res, body, [call(spawnTool, { message: 'ROUNDGUARD_CHILD. Run read-only fixture steps until the fixture returns its final result, then return it.', fork_context: false })]);
+        const assignment = 'ROUNDGUARD_CHILD. Run read-only fixture steps until the fixture returns its final result, then return it.';
+        const args = localV2 ? { task_name: 'fixture', message: assignment, fork_turns: 'all' } : { message: assignment, fork_context: false };
+        reply(res, body, [call(spawnTool, args)]);
       } else if (isChild) {
         if (steps++ < 102) {
           const tool = tools.find(tool => /(^|__)view_image$/.test(tool.name));
@@ -106,11 +113,16 @@ supports_websockets = false
           reply(res, body, [message(childResult)]);
         }
       } else {
-        const received = (body.input || []).filter(item => item.type === 'function_call_output' || item.role === 'user');
+        const received = (body.input || []).filter(item => item.type === 'function_call_output' || item.role === 'user' || item.role === 'developer');
         parentReceived ||= childDone && JSON.stringify(received).includes(childResult);
         if (parentReceived) { reply(res, body, [message(`Parent received ${childResult}`)]); return true; }
         const wait = tools.find(tool => /(^|__)(wait|wait_agent)$/.test(tool.name));
         if (!wait) await writeFile(path.join(directory, 'codex-tools.json'), JSON.stringify(tools, null, 2));
+        if (localV2) {
+          assert.ok(traffic.length < 125, 'V2 child result not received');
+          reply(res, body, [call(wait, { timeout_ms: 10000 })]);
+          return true;
+        }
         const outputs = (body.input || []).filter(item => item.type === 'function_call_output').map(item => textOf(item.output)).join('\n');
         assert.doesNotMatch(outputs, /"errored"\s*:/, 'Codex 子代理已报错终止。' + outputs.slice(-800));
         agentId ||= outputs.match(/"agent_id"\s*:\s*"([^"]+)"/)?.[1];
@@ -142,6 +154,13 @@ supports_websockets = false
   const parentKeys = new Set(traffic.filter(row => !row.subagent).map(row => row.key));
   const childKeys = new Set(traffic.filter(row => row.subagent).map(row => row.key));
   assert.ok(parentKeys.size && childKeys.size && [...childKeys].every(key => !parentKeys.has(key)), 'Codex 父子代理共用了上游计数窗口');
+  if (localV2) {
+    assert.equal(compactions, 0);
+    assert.ok(firstHandoff && firstHandoff <= 32, 'V2 child missed local folding');
+    assert.ok(childKeys.size >= 3, 'V2 child did not continue through multiple folds');
+    console.log('PASS Codex V2 子代理完成 102 次工具续接并交回结果，首次本地交接轮次', firstHandoff, '独立子窗口数', childKeys.size);
+    return;
+  }
   assert.ok(compactions > 0, '子代理没有进入原生压缩');
   if (process.env.ROUND_GUARD_EARLY_ERROR === '1') assert.ok(recoveredFromLimit, '提前达限后没有压缩恢复');
   console.log(`PASS Codex执行器: 子代理${steps - 1}次工具续接、${compactions}次原生压缩、结果交回父会话`);

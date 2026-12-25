@@ -215,7 +215,7 @@ try {
     { id: 'mixed', name: 'Mixed group', members: ['selected/model', 'untouched/model'], routing: 'rotate', affinity: 'off', context: 200000 },
     { id: 'mixedchat', name: 'Mixed Chat group', members: ['chatselected/model', 'chatuntouched/model'], routing: 'rotate', affinity: 'off', context: 200000 },
   ];
-  const providers = ['selected', 'untouched', 'backup', 'chatselected', 'chatuntouched'].map(id => {
+  const providers = ['selected', 'untouched', 'backup', 'chatselected', 'chatuntouched', 'localonly'].map(id => {
     const prefix = id.endsWith('untouched') ? '/untouched' : '';
     const url = `http://127.0.0.1:${upstreamPort}${prefix}/v1`;
     return {
@@ -229,6 +229,7 @@ try {
   // A saved 0.1.7 default must not re-enable early folding after an upgrade.
   const pluginSettings = { plugins: [{ spec: pluginRoot, options: {
     enabled: true, providers: ['selected', 'chatselected'], roundLimit: 95, fallbackAt: 97, backupModel: 'backup/model',
+    localProviders: ['localonly'], localAt: 32,
     gatewayTimeoutMs: Number(process.env.ROUND_GUARD_HOOK_BUDGET || 30000),
   } }] };
   await json(path.join(config, 'plugins.json'), pluginSettings);
@@ -267,6 +268,33 @@ try {
   assert.equal(await readFile(stateFile, 'utf8'), '{"windows":');
   await json(stateFile, { windows: {} });
   console.log('PASS 状态文件损坏时，三种协议第99轮保留历史，第100轮仅折叠组内选中成员');
+  const batch = Array.from({ length: 128 }, (_, index) => 'check package-' + index).join('\n');
+  const command = { type: 'custom_tool_call', name: 'batch', call_id: 'batch-1', input: batch };
+  const result = { type: 'custom_tool_call_output', call_id: 'batch-1',
+    output: 'task running\n'.repeat(9000) + 'ERROR src/worker.js:42 failed\nProcess exited with code 17\n' + 'cleanup\n'.repeat(13000) };
+  const localHistory = [inherited[0], command, result, ...inherited.slice(1, 19)];
+  const localSession = 'unsupported-compact';
+  const localModel = 'localonly/model';
+  const original = await ask('responses', localModel, localHistory, localSession);
+  assert.equal(original.status, 200);
+  const prior = captures.length;
+  clientHandler = (_, res) => {
+    clientHandler = undefined;
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: '本站不支持上下文压缩，请直接新开一个会话继续' } }));
+    return true;
+  };
+  const nativeAsk = { role: 'user', content: 'You are performing a CONTEXT CHECKPOINT COMPACTION.' };
+  const refused = await ask('responses', localModel, [...localHistory, nativeAsk], localSession, true);
+  assert.equal(refused.status, 400);
+  const resumed = await ask('responses', localModel, localHistory, localSession, true);
+  assert.equal(resumed.status, 200);
+  assert.equal(resumed.body.usage.total_tokens, 105);
+  assert.equal(captures.length, prior + 2);
+  const handoff = captures.at(-1).body.input.find(item => item.content?.includes('[Local handoff'));
+  assert.ok(handoff?.content.includes(batch), '128 条命令的原文丢失');
+  assert.match(handoff.content, /omitted.*ERROR src\/worker.js:42 failed.*Process exited with code 17.*omitted/s);
+  console.log('PASS 仅本地模式在上游明确拒绝原生压缩后，下次普通请求提前折叠');
   // Exercise the limiter through a provider outside the plugin selection.
   for (let count = 1; count <= 101; count++) {
     const plain = await ask('responses', 'untouched/model', [{ role: 'user', content: 'control' }], 'limit-control');
@@ -451,9 +479,12 @@ try {
   summaryFailureStatus = 0;
   const { runMixed } = await import('./mixed-host.mjs');
   await runMixed({ ask, captures });
-  if (process.env.ROUND_GUARD_CODEX === '1') {
+  const localV2 = process.env.ROUND_GUARD_CODEX_V2 === '1';
+  if (process.env.ROUND_GUARD_CODEX === '1' || localV2) {
     const { runCodex } = await import('./codex-client.mjs');
-    await runCodex({ directory, base, env, setHandler: handler => { clientHandler = handler; } });
+    const before = captures.length;
+    await runCodex({ directory, base, env, localV2, setHandler: handler => { clientHandler = handler; } });
+    if (localV2) assert.ok(!captures.slice(before).some(row => row.body.instructions?.includes('Summarize this coding conversation')));
     clientHandler = undefined;
   }
   if (process.env.ROUND_GUARD_CLAUDE === '1') {

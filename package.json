@@ -1,6 +1,6 @@
 {
   "name": "one-hundred-rounds",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "private": true,
   "type": "module",
   "main": "./index.mjs",
@@ -25,6 +25,8 @@
     "options": {
       "enabled": true,
       "providers": [],
+      "localProviders": [],
+      "localAt": 95,
       "timingVersion": 1,
       "roundLimit": 95,
       "fallbackAt": 100,

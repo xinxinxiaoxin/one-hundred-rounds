@@ -1,12 +1,11 @@
 const $ = selector => document.querySelector(selector);
 const fields = $('#fields');
-const providers = $('#providers');
 const enabled = $('#enabled');
 const backup = $('#backup-model');
 const modelProvider = $('#model-provider');
-const providerPicker = $('#provider-picker');
+const nativePicker = providerPicker('providers', '');
+const providerPickers = [nativePicker, providerPicker('localProviders', 'local-')];
 const modelPicker = $('#model-picker');
-const providerSearch = $('#provider-search');
 const modelSearch = $('#model-search');
 const modelHelp = $('#model-help');
 const modelCount = $('#model-count');
@@ -15,14 +14,16 @@ const catalogError = $('#catalog-error');
 const save = $('#save');
 const nativeInput = $('#round-limit');
 const fallbackInput = $('#fallback-at');
+const localInput = $('#local-at');
 const resetTiming = $('#reset-timing');
+const resetLocal = $('#reset-local');
 const timingError = $('#timing-error');
-const defaults = { roundLimit: 95, fallbackAt: 100 };
+const localError = $('#local-error');
+const defaults = { roundLimit: 95, fallbackAt: 100, localAt: 95 };
 const providerChanges = new Map();
 let saved = {};
 let catalog;
 let selectedModel = '';
-let providerRows;
 let modelOptions = [];
 let selectedEntry;
 let modelValidationError = '';
@@ -30,16 +31,19 @@ let reading = false;
 
 function timingOf(options) {
   const { roundLimit, fallbackAt } = options;
-  if (!Number.isSafeInteger(roundLimit) || roundLimit < 2) return defaults;
+  const localAt = Number.isSafeInteger(options.localAt) && options.localAt >= 3 ? options.localAt : defaults.localAt;
+  if (!Number.isSafeInteger(roundLimit) || roundLimit < 2) return { ...defaults, localAt };
   if (options.timingVersion === 1 && Number.isSafeInteger(fallbackAt) && fallbackAt > roundLimit) {
-    return { roundLimit, fallbackAt };
+    return { roundLimit, fallbackAt, localAt };
   }
-  return { ...defaults, roundLimit: Math.min(roundLimit, defaults.roundLimit) };
+  return { ...defaults, roundLimit: Math.min(roundLimit, defaults.roundLimit), localAt };
 }
 
-function displayThresholds(timing = timingOf(saved)) {
+function displayThresholds() {
+  const timing = timingOf(saved);
   nativeInput.value = String(timing.roundLimit);
   fallbackInput.value = String(timing.fallbackAt);
+  localInput.value = String(timing.localAt);
   previewTiming();
 }
 
@@ -61,6 +65,11 @@ function previewTiming() {
     : '客户端收到提醒后决定何时压缩。';
   $('#timing-warning').hidden = !timingError.hidden || fallback <= 100;
   resetTiming.disabled = start === defaults.roundLimit && fallback === defaults.fallbackAt;
+  const local = Number(localInput.value);
+  localError.hidden = Number.isSafeInteger(local) && local >= 3;
+  localInput.setAttribute('aria-invalid', String(!localError.hidden));
+  $('#local-warning').hidden = !localError.hidden || local <= 100;
+  resetLocal.disabled = local === defaults.localAt;
 }
 
 function timingChanges() {
@@ -68,6 +77,7 @@ function timingChanges() {
   const changes = {};
   if (Number(nativeInput.value) !== original.roundLimit) changes.roundLimit = Number(nativeInput.value);
   if (Number(fallbackInput.value) !== original.fallbackAt) changes.fallbackAt = Number(fallbackInput.value);
+  if (Number(localInput.value) !== original.localAt) changes.localAt = Number(localInput.value);
   return changes;
 }
 
@@ -86,10 +96,10 @@ function hasChanges() {
 }
 
 function updateSaveButton() {
-  save.disabled = !timingError.hidden || !hasChanges() || (reading && (enabled.checked || choicesChanged()));
+  save.disabled = !timingError.hidden || !localError.hidden || !hasChanges() || (reading && (enabled.checked || choicesChanged()));
   const hint = $('#switch-hint');
   if (!enabled.checked) hint.textContent = '暂停期间，保留已选供应商和模型。';
-  else if (catalog && !catalog.providers.some(row => providerChanges.get(row.id) ?? saved.providers?.includes(row.id))) {
+  else if (catalog && !providerPickers.some(picker => picker.count)) {
     hint.textContent = '选择至少一家供应商后，保护才会生效。';
   } else hint.textContent = '主会话和可识别的子代理分别计数。';
 }
@@ -99,40 +109,69 @@ function edited() {
   updateSaveButton();
 }
 
-function selectionPreview() {
-  const existing = new Set(saved.providers || []);
-  const names = [];
-  for (const row of catalog?.providers || []) {
-    const selected = providerChanges.get(row.id) ?? existing.has(row.id);
-    if (selected) names.push(row.name);
-    const checkbox = providerRows?.get(row.id)?.checkbox;
-    if (checkbox && checkbox.checked !== selected) checkbox.checked = selected;
-  }
-  $('#provider-count').textContent = catalog ? `已选 ${names.length} / ${catalog.providers.length} 家` : '暂不可用';
-  const preview = $('#provider-selection');
-  preview.title = names.join('、');
-  preview.textContent = catalog ? (preview.title || '展开选择供应商') : '保留已保存的保护范围';
+function providerPicker(key, prefix) {
+  return {
+    key,
+    panel: $(`#${prefix}provider-picker`),
+    list: $(`#${prefix}providers`),
+    search: $(`#${prefix}provider-search`),
+    empty: $(`#${prefix}provider-empty`),
+    preview: $(`#${prefix}provider-selection`),
+    counter: $(`#${prefix}provider-count`),
+    count: 0,
+  };
 }
 
-function filterProviders() {
-  const query = providerSearch.value.trim().toLowerCase();
+function providerModes(options, changes = providerChanges) {
+  const modes = new Map();
+  for (const { key } of providerPickers) {
+    if (Array.isArray(options[key])) {
+      for (const id of options[key]) modes.set(id, key);
+    }
+  }
+  for (const [id, mode] of changes) {
+    if (mode) modes.set(id, mode);
+    else modes.delete(id);
+  }
+  return modes;
+}
+
+function selectionPreview() {
+  const modes = providerModes(saved);
+  for (const picker of providerPickers) {
+    const names = [];
+    for (const row of catalog?.providers || []) {
+      const selected = modes.get(row.id) === picker.key;
+      if (selected) names.push(row.name);
+      const checkbox = picker.rows?.get(row.id)?.checkbox;
+      if (checkbox && checkbox.checked !== selected) checkbox.checked = selected;
+    }
+    picker.count = names.length;
+    picker.counter.textContent = catalog ? `已选 ${names.length} / ${catalog.providers.length} 家` : '暂不可用';
+    picker.preview.title = names.join('、');
+    picker.preview.textContent = catalog ? (picker.preview.title || '展开选择供应商') : '保留已保存的保护范围';
+    if (picker.panel.open && picker.rows && picker.search.value) filterProviders(picker);
+  }
+}
+
+function filterProviders({ search: input, rows, empty }) {
+  const query = input.value.trim().toLowerCase();
   let visible = 0;
   let hiddenSelected = 0;
-  for (const { label, search, checkbox } of providerRows.values()) {
+  for (const { label, search, checkbox } of rows.values()) {
     label.hidden = !search.includes(query);
     if (!label.hidden) visible++;
     else if (checkbox.checked) hiddenSelected++;
   }
-  const empty = $('#provider-empty');
   empty.hidden = visible > 0 && !hiddenSelected;
   let message = visible ? '' : '没有匹配的供应商。';
-  if (!providerRows.size) message = '喜鹊中暂无已启用的供应商。';
+  if (!rows.size) message = '喜鹊中暂无已启用的供应商。';
   if (hiddenSelected) message += `另有 ${hiddenSelected} 家已选供应商未显示，清空搜索可查看。`;
   empty.textContent = message;
 }
 
-function createProviderRows() {
-  providerRows = new Map();
+function createProviderRows(picker) {
+  picker.rows = new Map();
   for (const row of catalog.providers) {
     const label = document.createElement('label');
     label.className = 'row';
@@ -148,27 +187,27 @@ function createProviderRows() {
     }
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';
-    checkbox.name = 'provider';
+    checkbox.name = picker.key;
     checkbox.value = row.id;
     label.append(checkbox, content);
-    providerRows.set(row.id, { label, checkbox, search: `${row.name} ${row.id}`.toLowerCase() });
+    picker.rows.set(row.id, { label, checkbox, search: `${row.name} ${row.id}`.toLowerCase() });
   }
   selectionPreview();
 }
 
-function renderProviders() {
-  if (!catalog || !providerPicker.open) return;
-  if (!providerRows) createProviderRows();
+function renderProviders(picker) {
+  if (!catalog || !picker.panel.open) return;
+  if (!picker.rows) createProviderRows(picker);
   const checked = [];
   const unchecked = [];
-  for (const { label, checkbox } of providerRows.values()) {
+  for (const { label, checkbox } of picker.rows.values()) {
     if (checkbox.checked) checked.push(label);
     else unchecked.push(label);
   }
   const rows = checked.concat(unchecked);
-  if (rows.some((row, index) => row !== providers.children[index])) providers.replaceChildren(...rows);
-  providers.scrollTop = 0;
-  filterProviders();
+  if (rows.some((row, index) => row !== picker.list.children[index])) picker.list.replaceChildren(...rows);
+  picker.list.scrollTop = 0;
+  filterProviders(picker);
 }
 
 function modelPreview() {
@@ -179,7 +218,7 @@ function modelPreview() {
   preview.textContent = name ? `${name} / ${modelName}` : selectedModel || '本地折叠';
   preview.title = selectedModel || preview.textContent;
   const warning = $('#model-warning');
-  warning.hidden = !catalog || !modelValidationError;
+  warning.hidden = !catalog || !modelValidationError || (!nativePicker.count && selectedModel === saved.backupModel);
   warning.textContent = warning.hidden ? '' : modelValidationError;
   $('#model-disclosure').hidden = !selectedModel;
   modelHelp.textContent = selectedModel ? '可接手直连模型的原生压缩。' : '本地折叠无需额外调用模型。';
@@ -269,20 +308,25 @@ function applyCatalog(next) {
   const changed = !next || next.revision !== catalog?.revision;
   catalog = next;
   if (changed) {
-    providerRows = undefined;
-    providers.replaceChildren();
-    $('#provider-empty').hidden = true;
+    for (const picker of providerPickers) {
+      picker.rows = undefined;
+      picker.list.replaceChildren();
+      picker.empty.hidden = true;
+    }
     backup.replaceChildren();
     backup.disabled = true;
     modelSearch.hidden = true;
     modelCount.hidden = true;
     modelProvider.replaceChildren();
   }
-  providerSearch.disabled = modelProvider.disabled = !catalog;
-  providerSearch.hidden = !catalog || catalog.providers.length <= 6;
-  if (providerSearch.hidden) providerSearch.value = '';
+  modelProvider.disabled = !catalog;
+  for (const { search } of providerPickers) {
+    search.disabled = !catalog;
+    search.hidden = !catalog || catalog.providers.length <= 6;
+    if (search.hidden) search.value = '';
+  }
   selectionPreview();
-  if (changed) renderProviders();
+  if (changed) providerPickers.forEach(renderProviders);
   modelPreview();
   if (modelPicker.open && (changed || (modelProvider.value && backup.disabled))) renderModels();
 }
@@ -334,9 +378,14 @@ async function checkSelectedModel(directory, inactive) {
   modelPreview();
 }
 
-async function loadCatalog(confirmCurrent = false, saving = false) {
+function lockPickers(locked) {
+  modelPicker.inert = locked;
+  for (const picker of providerPickers) picker.panel.inert = locked;
+}
+
+async function loadCatalog({ confirmCurrent = false, saving = false, validateModel = false } = {}) {
   reading = true;
-  modelPicker.inert = providerPicker.inert = !catalog || saving;
+  lockPickers(!catalog || saving);
   refresh.disabled = true;
   refresh.textContent = confirmCurrent && !saving ? '刷新中…' : '刷新列表';
   updateSaveButton();
@@ -346,8 +395,8 @@ async function loadCatalog(confirmCurrent = false, saving = false) {
     const inactive = discardInactive(next);
     catalogError.hidden = true;
     applyCatalog(next);
-    modelPicker.inert = providerPicker.inert = saving;
-    await checkSelectedModel(next, inactive);
+    lockPickers(saving);
+    if (validateModel || nativePicker.count || selectedModel !== saved.backupModel) await checkSelectedModel(next, inactive);
     if (inactive.length) return `喜鹊已停用 ${inactive.join('、')}，已取消这些待选项。请检查剩余选择后保存。`;
   } catch (error) {
     applyCatalog(undefined);
@@ -356,27 +405,32 @@ async function loadCatalog(confirmCurrent = false, saving = false) {
     catalogError.hidden = false;
     return problem;
   } finally {
-    modelPicker.inert = providerPicker.inert = false;
+    lockPickers(false);
     refresh.disabled = reading = false;
     refresh.textContent = '刷新列表';
     updateSaveButton();
   }
 }
 
-providerPicker.addEventListener('toggle', () => {
-  if (!providerPicker.open) return;
-  providerSearch.value = '';
-  renderProviders();
-});
+for (const picker of providerPickers) {
+  picker.panel.addEventListener('toggle', () => {
+    if (!picker.panel.open) return;
+    picker.search.value = '';
+    renderProviders(picker);
+  });
+  picker.search.addEventListener('input', () => filterProviders(picker));
+  picker.list.addEventListener('change', event => {
+    const input = event.target;
+    const previous = providerModes(saved, []).get(input.value) || '';
+    const mode = input.checked ? picker.key : '';
+    if (mode === previous) providerChanges.delete(input.value);
+    else providerChanges.set(input.value, mode);
+    selectionPreview();
+    modelPreview();
+    edited();
+  });
+}
 modelPicker.addEventListener('toggle', renderModels);
-providerSearch.addEventListener('input', filterProviders);
-providers.addEventListener('change', event => {
-  const input = event.target;
-  if (input.checked === (saved.providers || []).includes(input.value)) providerChanges.delete(input.value);
-  else providerChanges.set(input.value, input.checked);
-  selectionPreview();
-  edited();
-});
 modelSearch.addEventListener('input', filterModels);
 modelProvider.addEventListener('change', () => {
   if (!modelProvider.value) {
@@ -397,14 +451,21 @@ backup.addEventListener('change', () => {
 });
 enabled.addEventListener('change', edited);
 $('#paused').addEventListener('change', edited);
-for (const input of [nativeInput, fallbackInput]) {
+for (const input of [nativeInput, fallbackInput, localInput]) {
   input.addEventListener('input', () => {
     previewTiming();
     edited();
   });
 }
 resetTiming.addEventListener('click', () => {
-  displayThresholds(defaults);
+  nativeInput.value = String(defaults.roundLimit);
+  fallbackInput.value = String(defaults.fallbackAt);
+  previewTiming();
+  edited();
+});
+resetLocal.addEventListener('click', () => {
+  localInput.value = String(defaults.localAt);
+  previewTiming();
   edited();
 });
 refresh.addEventListener('click', () => refreshCatalog(true));
@@ -412,7 +473,7 @@ refresh.addEventListener('click', () => refreshCatalog(true));
 async function refreshCatalog(manual) {
   if (reading || fields.disabled) return;
   showStatus('');
-  const problem = await loadCatalog(manual);
+  const problem = await loadCatalog({ confirmCurrent: manual });
   if ($('#status').textContent) return;
   if (problem) showStatus(catalog ? problem : '', true);
   else if (hasChanges()) edited();
@@ -420,14 +481,15 @@ async function refreshCatalog(manual) {
 }
 
 save.addEventListener('click', async () => {
-  if (!timingError.hidden) return;
+  if (!timingError.hidden || !localError.hidden) return;
   fields.disabled = true;
   showStatus('正在保存…');
   try {
     const changedEnabled = enabled.checked !== (saved.enabled !== false);
     const changedModel = selectedModel !== (saved.backupModel || '');
     const timingEdits = timingChanges();
-    const addingProvider = [...providerChanges.values()].includes(true);
+    const additions = new Set(providerChanges.values());
+    additions.delete('');
     let problem;
     const result = await updateOptions(async current => {
       const timing = { ...timingOf(current), ...timingEdits };
@@ -438,30 +500,30 @@ save.addEventListener('click', async () => {
       const updated = { ...current, ...timing, timingVersion: 1 };
       if (changedEnabled) updated.enabled = enabled.checked;
       if (problem) return updated; // Retry a pause-only write without applying rejected edits.
-      const protecting = (changedEnabled && enabled.checked) || addingProvider;
+      const modes = providerModes(current);
+      const enablingNative = additions.has(nativePicker.key) || (changedEnabled && enabled.checked && [...modes.values()].includes(nativePicker.key));
       // A second page may have changed the backup during the bridge cooldown.
-      if (protecting && !changedModel && selectedModel !== (current.backupModel || '')) {
+      if (enablingNative && !changedModel && selectedModel !== (current.backupModel || '')) {
         saved = { ...saved, backupModel: current.backupModel };
         restoreSavedModel();
       }
-      const needsValidModel = selectedModel && (changedModel || protecting);
+      const needsValidModel = selectedModel && (changedModel || enablingNative);
       if (!catalog && changedEnabled && choicesChanged()) {
         problem = '目录暂不可用。';
-      } else if ((!catalog && choicesChanged()) || addingProvider || needsValidModel) {
+      } else if ((!catalog && choicesChanged()) || additions.size || needsValidModel) {
         showStatus('正在核对已启用的供应商和模型…');
-        problem = await loadCatalog(true, true);
-        if (!problem && needsValidModel) problem = modelValidationError;
+        problem = await loadCatalog({ confirmCurrent: true, saving: true, validateModel: needsValidModel });
+        if (!problem && needsValidModel && (changedModel || catalog.providers.some(row => modes.get(row.id) === nativePicker.key))) {
+          problem = modelValidationError;
+        }
       }
       if (problem && (!changedEnabled || enabled.checked)) return;
       showStatus('正在保存…');
       if (problem) return updated;
       if (providerChanges.size) {
-        const ids = new Set(current.providers || []);
-        for (const [id, checked] of providerChanges) {
-          if (checked) ids.add(id);
-          else ids.delete(id);
-        }
-        updated.providers = [...ids];
+        updated.providers = [];
+        updated.localProviders = [];
+        for (const [id, mode] of modes) updated[mode].push(id);
       }
       if (changedModel) updated.backupModel = selectedModel;
       return updated;

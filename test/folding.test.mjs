@@ -55,6 +55,104 @@ test('a result arriving after a saved fold restores the earlier tool call', () =
   assert.ok(applySummary(input, updated).includes(call));
 });
 
+test('local handoff keeps a pending batch intact across interleaved results and a later fold', () => {
+  const before = history(39);
+  const commands = Array.from({ length: 128 }, (_, index) => 'check package-' + index).join('\n');
+  const batch = [
+    { type: 'reasoning', encrypted_content: 'opaque' },
+    { role: 'assistant', phase: 'commentary', content: 'Checking the workspace.' },
+    { type: 'custom_tool_call', call_id: 'batch', name: 'exec', input: commands },
+  ];
+  for (let index = 0; index < 120; index++) {
+    if (index === 20) batch.push({ type: 'agent_message', author: '/root/worker', recipient: '/root', content: [{ type: 'input_text', text: 'Message Type: MESSAGE\nProgress' }] });
+    if (index === 60) batch.push({ role: 'developer', content: [{ type: 'input_text', text: 'Message Type: FINAL_ANSWER\nTask name: /root/worker' }] });
+    const id = 'read-' + index;
+    batch.push({ type: 'function_call', name: 'read', call_id: id, arguments: '{}' },
+      { type: 'function_call_output', call_id: id, output: 'done' });
+  }
+  const input = [...before, ...batch];
+  const compact = { ...localFold(input, 'responses', 3), handoff: true };
+  assert.equal(compact.cut, before.length);
+  assert.deepEqual(applySummary(input, compact).slice(-batch.length), batch);
+  const canceled = input.with(before.length + 2, { ...batch[2], status: 'cancelled' });
+  assert.ok(localFold(canceled, 'responses', 3).cut > before.length + 2);
+  input.push({ type: 'custom_tool_call_output', call_id: 'batch', output: '128 completed' });
+  assert.ok(matchesSummary(input, compact));
+  assert.deepEqual(applySummary(input, compact).slice(-batch.length - 1), input.slice(before.length));
+  input.push(...history(99));
+  const updated = { ...localFold(input, 'responses', 3), handoff: true };
+  const records = applySummary(input, updated);
+  assert.ok(records.some(item => item.content?.includes(commands)));
+  assert.ok(records.some(item => item.content?.includes('Tool result batch: 128 completed')));
+  assert.ok(records.includes(batch.find(item => item.type === 'agent_message')));
+  assert.doesNotMatch(JSON.stringify(records), /opaque/);
+});
+
+test('local handoff preserves command batches, V2 assignments, plans and failures amid long logs', () => {
+  const instructions = [
+    { role: 'developer', content: 'Return the findings to the parent.' },
+    { role: 'user', content: 'Verify all packages. Keep the original files.' },
+  ];
+  const commands = Array.from({ length: 128 }, (_, index) => 'run checks for package-' + index).join('\n');
+  const assignment = JSON.stringify({ task_name: 'inspect', message: 'Review only lib/worker.js. ' + 'details '.repeat(500) });
+  const report = 'Message Type: FINAL_ANSWER\nTask name: /root/inspect\n' + 'results '.repeat(500) + '\nNext step: review log.';
+  const input = [
+    ...instructions,
+    { type: 'function_call', namespace: 'functions', name: 'collaboration__spawn_agent', call_id: 'child', arguments: assignment },
+    { type: 'function_call_output', call_id: 'child', output: report },
+    { type: 'function_call', name: 'update_plan', call_id: 'plan', arguments: '{"pending":"Check outstanding failures"}' },
+    { type: 'function_call_output', call_id: 'plan', output: 'Plan updated.' },
+    { type: 'custom_tool_call', name: 'exec', call_id: 'batch', input: commands },
+    { type: 'custom_tool_call_output', call_id: 'batch', output: 'Process running with session ID 3833' },
+  ];
+  const noise = '0 errors. '.repeat(300);
+  const evidence = ['"exit_code":17', 'ERROR src/broken.js:68', 'modified lib/worker.js', '113 tests passed'];
+  for (let index = 0; index < 120; index++) {
+    const id = 'job-' + index;
+    input.push({ type: 'function_call', name: 'exec_command', call_id: id, arguments: '{}' },
+      { type: 'function_call_output', call_id: id, output: noise + (evidence[index] || 'done') + noise });
+  }
+  input.push(...history(99));
+  const compact = { ...localFold(input, 'responses'), handoff: true, triggeredAt: Date.UTC(2026, 11, 14) };
+  const folded = applySummary(input, compact);
+  assert.deepEqual(folded.slice(0, 2), instructions);
+  const records = folded[2].content;
+  assert.ok(records.length < 145000);
+  assert.match(records, /Local handoff at 2026-12-14T00:00:00.000Z/);
+  assert.match(records, /functions\.collaboration__spawn_agent/);
+  for (const expected of [assignment, report, 'Check outstanding failures', commands, 'session ID 3833', ...evidence]) {
+    assert.ok(records.includes(expected), expected.slice(0, 80));
+  }
+  assert.match(records, /omitted/);
+});
+
+test('local handoff records terminal call statuses even when a tool sent no output', () => {
+  const calls = ['cancelled', 'canceled', 'incomplete', 'failed'].map(status => ({
+    type: 'function_call', name: 'exec_command', call_id: 'check-' + status, arguments: 'npm test', status,
+  }));
+  const input = [...calls, ...history(99)];
+  const records = applySummary(input, { ...localFold(input, 'responses'), handoff: true })[0].content;
+  for (const call of calls) assert.ok(records.includes('Tool status ' + call.call_id + ': ' + call.status));
+  assert.doesNotMatch(records, /Tool result/);
+});
+
+test('local handoff masks credentials in generated records without changing the source', () => {
+  const input = [
+    { role: 'user', content: 'Run the checks.' },
+    { role: 'assistant', content: 'API_KEY=placeholder-key' },
+    { type: 'function_call', name: 'verify', call_id: 'verify', arguments: '{"password":"test placeholder-pass"}' },
+    { type: 'function_call_output', call_id: 'verify', output: 'Authorization: Bearer placeholder-token\nExit code: 1' },
+    { type: 'function_call', name: 'verify', call_id: 'quoted', arguments: JSON.stringify({ password: 'start"placeholder-tail', request: 'keep-request' }) },
+    { type: 'function_call', name: 'exec_command', call_id: 'cli', arguments: JSON.stringify({ cmd: 'example --token placeholder-token --password "two words placeholder-pass" --format text' }) },
+    ...history(99),
+  ];
+  const records = applySummary(input, { ...localFold(input, 'responses'), handoff: true })[1].content;
+  assert.doesNotMatch(records, /placeholder/);
+  assert.match(records, /redacted.*Exit code: 1/s);
+  assert.match(records, /keep-request.*--format text/s);
+  assert.equal(input[2].arguments, '{"password":"test placeholder-pass"}');
+});
+
 test('older Responses records retain visible summaries, patch operations and hosted tool results', () => {
   const input = [
     { role: 'user', content: 'Check the file.' },
