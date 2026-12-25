@@ -281,6 +281,31 @@ test('local timing is validated and reset independently of native timing', async
   assert.deepEqual(page.options.providers, []);
 });
 
+test('the local context threshold defaults to 245K and can be adjusted, disabled and reset', async () => {
+  const page = await settings('', undefined, { localProviders: ['new'], localAt: 67 });
+  const field = page.element('#local-context-k');
+  assert.equal(field.value, '245');
+  for (const value of ['', -1, 1.5]) {
+    field.input(value);
+    assert.equal(page.element('#save').disabled, true);
+    assert.equal(page.element('#local-error').hidden, false);
+  }
+  field.input(200);
+  page.onNextWrite({ localAt: 60 });
+  await page.save();
+  assert.equal(page.options.localAt, 60);
+  assert.equal(optionsOf(page.options).localContextK, 200);
+  const reopened = await settings('', undefined, page.options);
+  assert.equal(reopened.element('#local-context-k').value, '200');
+  reopened.element('#local-context-k').input(0);
+  await reopened.save();
+  assert.equal(optionsOf(reopened.options).localContextK, 0);
+  reopened.element('#reset-local').listeners.click();
+  await reopened.save();
+  assert.equal(reopened.options.localContextK, 245);
+  assert.equal(reopened.options.localAt, 95);
+});
+
 test('local edits merge with concurrent timing and provider edits without creating duplicate selections', async () => {
   const page = await settings('');
   page.chooseLocal('new');

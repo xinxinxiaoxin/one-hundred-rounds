@@ -14,7 +14,11 @@ Open **one hundred rounds** in the sidebar. Select providers in either **Native 
 
 Under **Native first**, set the first native reminder and the fallback request number. Enter whole numbers, starting at 2 for the reminder and choosing a later request for fallback. For example, **80 / 90** signals on successful replies 80 through 89 and falls back on request 90 if the client is still using the same window. The client decides when to run native compaction. A higher setting cannot raise a provider's actual limit.
 
-Under **Local folding only**, choose providers that reject native compaction. Set a separate request number, an integer of at least 3, default **95**. At that point the plugin folds visible history locally before sending the ordinary request. It skips native reminders and backup summary calls for those routes. Manual `/compact` and client-initiated compaction can still reach the provider and fail. If a matching failure explicitly reports unsupported context compaction, the next ordinary request in the same window folds early. The client controls whether it continues.
+Under **Local folding only**, choose providers that reject native compaction. The first of two thresholds triggers local folding before sending an ordinary request. The request number defaults to **95** (minimum 3). The input threshold defaults to **245K** (245,000 tokens) for all providers in this picker, including existing selections. Enter a whole number of thousands, or **0** to use the request threshold alone. This mode skips native reminders and backup summary calls. Manual `/compact` and client-initiated compaction can still reach the provider and fail. If a matching failure explicitly reports unsupported context compaction, the next ordinary request in the same window folds early. The client controls whether it continues.
+
+**Context threshold.** Each window checks the input it would send after applying any existing fold. This includes a worker's first inherited history, system instructions and tool schemas. Text is counted locally with the GPT `o200k_base` tokenizer. Message framing, encrypted reasoning and images are estimates. If the tokenizer or async hook is unavailable, the plugin uses a character estimate. A matching provider usage report at the threshold or an explicit context overflow also requests folding on the next ordinary turn. The client may stop after an error. Server-held history, provider-added instructions and provider-specific token counting can affect the actual limit.
+
+When the usual fold leaves less than 10% headroom, the plugin tries a shorter recent history while keeping tool calls paired. If necessary, it excerpts long assistant passages and tool results, including recent output, and marks gaps. It preserves user instructions, tool identifiers, pending calls and their arguments. A large prompt, tool definitions or attachments alone may still exceed the limit.
 
 **Save settings** applies each mode to its selected providers, including subagent conversations. The next request uses the saved timing and the existing count. Lowering a threshold below the current count can trigger it on the next ordinary request. **Restore defaults** resets the timing in that section. Save to apply the reset. Existing provider selections upgrade to Native first. The page keeps a valid legacy reminder and uses 100 for the legacy fallback. You can explicitly save 97 again.
 
@@ -48,7 +52,7 @@ The plugin estimates requests from the window's recorded attempts and the assist
 
 ## Local data and pausing
 
-Magpie's configuration directory contains `round-guard/state.json`, under `~/.config/magpie` by default or `$XDG_CONFIG_HOME/magpie` when set. It holds per-window counts, optional model summaries and history-prefix digests. Each new saved cut records the trigger (`round-N`, `provider-limit` or `native-rejected`) and its time (`triggeredAt` in milliseconds since the Unix epoch). Local folding stores the cut boundary and reconstructs the records from the client history on each request. Summaries can include private task content. The store retains up to 512 recent windows when idle.
+Magpie's configuration directory contains `round-guard/state.json`, under `~/.config/magpie` by default or `$XDG_CONFIG_HOME/magpie` when set. It holds per-window counts, optional model summaries and history-prefix digests. Each new saved cut records the trigger (`round-N`, `context-Nk`, `context-usage`, `context-limit`, `provider-limit` or `native-rejected`) and its time (`triggeredAt` in milliseconds since the Unix epoch). Local folding stores the cut boundary and numeric excerpt offsets and reconstructs the records from matching client history on each request. Summaries can include private task content. The store retains up to 512 recent windows when idle.
 
 Turning off protection on the plugin page, or deselecting a provider, lets Magpie forward the history supplied by the client again. A long task can then reach the provider's limit. When protection resumes, a saved summary can be reused if the history still matches.
 
@@ -67,9 +71,10 @@ The plugin builds the index and per-provider model lists under `ui/.round-guard-
 
 ## Validation
 
-Version 0.1.10 adds local-only provider selection. In isolated Magpie on Windows with a local upstream, a Codex V2 worker continued through multiple local folds and reported its result to the parent. [Validation record](VALIDATION.md)
+Version 0.1.11 adds input-based folding to local-only routes. In isolated Magpie on Windows with a local upstream, a Codex V2 worker inherited a 253K-token log and completed its assignment through a first-request fold. [Validation record](VALIDATION.md)
 
 ```sh
+npm install
 npm test
 npm run test:host
 ```

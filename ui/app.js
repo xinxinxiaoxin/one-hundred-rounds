@@ -15,11 +15,12 @@ const save = $('#save');
 const nativeInput = $('#round-limit');
 const fallbackInput = $('#fallback-at');
 const localInput = $('#local-at');
+const contextInput = $('#local-context-k');
 const resetTiming = $('#reset-timing');
 const resetLocal = $('#reset-local');
 const timingError = $('#timing-error');
 const localError = $('#local-error');
-const defaults = { roundLimit: 95, fallbackAt: 100, localAt: 95 };
+const defaults = { roundLimit: 95, fallbackAt: 100, localAt: 95, localContextK: 245 };
 const providerChanges = new Map();
 let saved = {};
 let catalog;
@@ -29,14 +30,19 @@ let selectedEntry;
 let modelValidationError = '';
 let reading = false;
 
+function validContext(value) {
+  return Number.isSafeInteger(value) && value >= 0 && Number.isSafeInteger(value * 1000);
+}
+
 function timingOf(options) {
   const { roundLimit, fallbackAt } = options;
   const localAt = Number.isSafeInteger(options.localAt) && options.localAt >= 3 ? options.localAt : defaults.localAt;
-  if (!Number.isSafeInteger(roundLimit) || roundLimit < 2) return { ...defaults, localAt };
+  const localContextK = validContext(options.localContextK) ? options.localContextK : defaults.localContextK;
+  if (!Number.isSafeInteger(roundLimit) || roundLimit < 2) return { ...defaults, localAt, localContextK };
   if (options.timingVersion === 1 && Number.isSafeInteger(fallbackAt) && fallbackAt > roundLimit) {
-    return { roundLimit, fallbackAt, localAt };
+    return { roundLimit, fallbackAt, localAt, localContextK };
   }
-  return { ...defaults, roundLimit: Math.min(roundLimit, defaults.roundLimit), localAt };
+  return { ...defaults, roundLimit: Math.min(roundLimit, defaults.roundLimit), localAt, localContextK };
 }
 
 function displayThresholds() {
@@ -44,6 +50,7 @@ function displayThresholds() {
   nativeInput.value = String(timing.roundLimit);
   fallbackInput.value = String(timing.fallbackAt);
   localInput.value = String(timing.localAt);
+  contextInput.value = String(timing.localContextK);
   previewTiming();
 }
 
@@ -66,10 +73,16 @@ function previewTiming() {
   $('#timing-warning').hidden = !timingError.hidden || fallback <= 100;
   resetTiming.disabled = start === defaults.roundLimit && fallback === defaults.fallbackAt;
   const local = Number(localInput.value);
-  localError.hidden = Number.isSafeInteger(local) && local >= 3;
-  localInput.setAttribute('aria-invalid', String(!localError.hidden));
+  const contextK = Number(contextInput.value);
+  const invalidLocal = !Number.isSafeInteger(local) || local < 3;
+  const invalidContext = !contextInput.value || !validContext(contextK);
+  localError.hidden = !invalidLocal && !invalidContext;
+  localError.textContent = invalidLocal ? '折叠轮次请填写从 3 开始的整数。'
+    : invalidContext ? '上下文阈值请填写非负整数，填 0 关闭。' : '';
+  localInput.setAttribute('aria-invalid', String(invalidLocal));
+  contextInput.setAttribute('aria-invalid', String(invalidContext));
   $('#local-warning').hidden = !localError.hidden || local <= 100;
-  resetLocal.disabled = local === defaults.localAt;
+  resetLocal.disabled = local === defaults.localAt && contextK === defaults.localContextK;
 }
 
 function timingChanges() {
@@ -78,6 +91,7 @@ function timingChanges() {
   if (Number(nativeInput.value) !== original.roundLimit) changes.roundLimit = Number(nativeInput.value);
   if (Number(fallbackInput.value) !== original.fallbackAt) changes.fallbackAt = Number(fallbackInput.value);
   if (Number(localInput.value) !== original.localAt) changes.localAt = Number(localInput.value);
+  if (Number(contextInput.value) !== original.localContextK) changes.localContextK = Number(contextInput.value);
   return changes;
 }
 
@@ -451,7 +465,7 @@ backup.addEventListener('change', () => {
 });
 enabled.addEventListener('change', edited);
 $('#paused').addEventListener('change', edited);
-for (const input of [nativeInput, fallbackInput, localInput]) {
+for (const input of [nativeInput, fallbackInput, localInput, contextInput]) {
   input.addEventListener('input', () => {
     previewTiming();
     edited();
@@ -465,6 +479,7 @@ resetTiming.addEventListener('click', () => {
 });
 resetLocal.addEventListener('click', () => {
   localInput.value = String(defaults.localAt);
+  contextInput.value = String(defaults.localContextK);
   previewTiming();
   edited();
 });

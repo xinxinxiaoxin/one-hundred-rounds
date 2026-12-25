@@ -8,6 +8,8 @@ import { MARKER, CODEX_COMPACT, compacting, historyReplies, windowIdentity, hook
 import * as middleware from '../guard.middleware.js';
 import { modelContext, summaryPrefix, matchesSummary } from '../lib/compact.mjs';
 import { detectRejection } from '../lib/limit.mjs';
+import { contextTokens } from '../lib/context.js';
+import { countTokens } from 'gpt-tokenizer/encoding/o200k_base';
 
 process.env.XDG_CONFIG_HOME = await mkdtemp(join(tmpdir(), 'one-hundred-regressions-'));
 const hooks = await import('../counter.hooks.js');
@@ -119,6 +121,98 @@ test('V2 siblings sharing inherited history use distinct local windows when only
   assert.equal(folded.compact.trigger, 'round-4');
   assert.notEqual(folded.session, first.session);
   assert.equal((await send('sibling', 2)).session, sibling.session);
+});
+
+test('a V2 fork checks inherited tokens on its first request and counts only the delivered history thereafter', async () => {
+  const ctx = { ...context('large-parent'), kind: 'subagent', options: { ...options, localProviders: ['local'] } };
+  const metadata = { 'x-codex-turn-metadata': JSON.stringify({ thread_id: 'fork-1', window_id: 'fork-1:0' }) };
+  const before = summaryCalls.length;
+  const body = { model: 'group/rotation', client_metadata: metadata, instructions: ' go'.repeat(2000),
+    tools: [{ type: 'function', name: 'inspect', description: ' go'.repeat(2000) }], input: [
+      { role: 'developer', content: 'Keep the original project rules.' },
+      { role: 'user', content: 'Complete the assignment.' },
+      { type: 'function_call', name: 'inspect', arguments: '{}', call_id: 'parent' },
+      { type: 'function_call_output', call_id: 'parent', output: ' go'.repeat(242000) },
+      ...history(6), { role: 'user', content: 'Worker assignment: verify the output.' },
+    ] };
+  const low = await hooks.onRequest({ ...body, tools: [] }, { ...ctx, kind: '' });
+  assert.equal(low[MARKER].patches.local.compact, undefined);
+  const marked = await hooks.onRequest(body, ctx);
+  const first = marked[MARKER].patches.local;
+  assert.equal(first.compact.trigger, 'context-245k');
+  const delivered = route(marked, ctx, 'local').request;
+  assert.ok(contextTokens(delivered, delivered.input, countTokens) < 245000);
+  assert.match(JSON.stringify(delivered.input), /Local handoff.*Worker assignment/s);
+  assert.deepEqual(delivered.input[0], body.input[0]);
+  assert.deepEqual(route(marked, ctx).request.input, body.input);
+  assert.deepEqual(route(marked, ctx, 'other').request.input, body.input);
+  await hooks.onResponse({ usage: { [MARKER]: { provider: 'local' } } }, { ...ctx, request: marked, success: true });
+  const continued = await hooks.onRequest({ ...body, input: [...body.input, ...history(1)] }, ctx);
+  assert.equal(continued[MARKER].patches.local.session, first.session);
+  assert.equal(continued[MARKER].patches.local.requests, first.requests + 1);
+  assert.equal(summaryCalls.length, before);
+});
+
+test('a single recent output can cross 245K without breaking its active calls or trimming the next result', async () => {
+  const ctx = { ...context('large-output'), options: { localProviders: ['local'] } };
+  const body = { model: 'local/model', input: [
+    { role: 'user', content: 'Run the job.' },
+    { type: 'function_call', name: 'exec', call_id: 'pending', arguments: '{"job":123}' },
+    { type: 'function_call', name: 'log', call_id: 'log', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'log', output: ' go'.repeat(125000) + ' ERROR src/file.js:17 keep this ' + ' go'.repeat(125000) },
+  ] };
+  const marked = await hooks.onRequest(body, ctx);
+  const first = marked[MARKER].patches.local;
+  assert.equal(first.compact.trigger, 'context-245k');
+  const delivered = route(marked, ctx, 'local').request.input;
+  assert.deepEqual(delivered.slice(0, 3), body.input.slice(0, 3));
+  assert.equal(delivered[3].call_id, 'log');
+  assert.match(delivered[3].output, /omitted.*ERROR src\/file.js:17 keep this.*omitted/s);
+  assert.ok(contextTokens(body, delivered, countTokens) < 245000);
+  const nextResult = { type: 'function_call_output', call_id: 'pending', output: ' task'.repeat(20000) };
+  const next = await hooks.onRequest({ ...body, input: [...body.input, nextResult] }, ctx);
+  assert.equal(next[MARKER].patches.local.session, first.session);
+  assert.deepEqual(route(next, ctx, 'local').request.input.at(-1), nextResult);
+  ctx.options.localContextK = 0;
+  const disabled = await hooks.onRequest(body, { ...ctx, session: 'disabled' });
+  assert.equal(disabled[MARKER].patches.local.compact, undefined);
+});
+
+test('local context pressure works without counters and keeps Claude and Chat tool pairs intact', async () => {
+  for (const protocol of ['anthropic', 'chat']) {
+    const ctx = { ...context('context-' + protocol), protocol, options: { localProviders: ['local'], localContextK: 10 } };
+    const output = ' event'.repeat(12000);
+    const messages = protocol === 'chat' ? [
+      { role: 'assistant', tool_calls: [{ id: 'run', function: { name: 'task', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'run', content: output },
+    ] : [
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'run', name: 'task', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'run', content: output }, { type: 'text', text: 'Finish the assignment.' }] },
+    ];
+    const body = { model: 'local/model', messages: [{ role: 'user', content: 'Task' }, ...messages] };
+    for (const source of [body, await hooks.onRequest(body, ctx)]) {
+      const delivered = route(source, ctx, 'local').request.messages;
+      assert.deepEqual(delivered[1], messages[0]);
+      assert.match(JSON.stringify(delivered[2]), /run.*omitted/s);
+      if (protocol === 'anthropic') assert.deepEqual(delivered[2].content[1], messages[1].content[1]);
+      assert.ok(contextTokens(body, delivered, countTokens) < 10000);
+    }
+  }
+});
+
+test('an observed context limit or real usage overrides a low estimate only for the selected local window', async () => {
+  const body = { model: 'local/model', input: history(8) };
+  for (const [trigger, reply] of [
+    ['context-usage', { usage: { input_tokens: 244000, output_tokens: 1000 } }],
+    ['context-limit', { error: { code: 'context_length_exceeded' } }],
+    [undefined, { error: { message: 'A timeout occurred' } }],
+  ]) {
+    const ctx = { ...context('observed-' + trigger), options: { localProviders: ['local'] } };
+    const request = await hooks.onRequest(body, ctx);
+    await hooks.onResponse(reply, { ...ctx, request, success: !reply.error });
+    const next = await hooks.onRequest(body, ctx);
+    assert.equal(next[MARKER].patches.local.compact?.trigger, trigger);
+  }
 });
 
 test('a pinned V2 batch counts new requests without rotating on every interleaved result', async () => {

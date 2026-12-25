@@ -1,5 +1,6 @@
 import { MARKER, markerFrom, compacting, isRoundLimit, CODEX_COMPACT, CLAUDE_COMPACT, optionsOf, policyFor, handles, directProviderOf, historyReplies, itemsOf } from './lib/policy.js';
 import { applySummary, localCut } from './lib/history.js';
+import { planContextFold } from './lib/context.js';
 
 function visitLastUserText(body, protocol, visit) {
   if (protocol === 'responses' && typeof body.input === 'string') return visit(body, 'input', 0);
@@ -42,22 +43,27 @@ function historyGuard(body, ctx) {
   const options = optionsOf(ctx.options);
   if (!handles(body, ctx, options) || compacting(body, ctx)) return;
   const requests = historyReplies(body, ctx.protocol) + 1;
-  if (requests < options.roundLimit && (!options.localProviders.length || requests < options.localAt)) return;
+  const items = itemsOf(body, ctx.protocol);
+  const contextPlan = options.localProviders.length && requests > 1
+    ? planContextFold(body, items, policyFor(options, options.localProviders[0])) : undefined;
+  if (!contextPlan && requests < options.roundLimit && (!options.localProviders.length || requests < options.localAt)) return;
   const patches = {};
   const folds = new Map();
   for (const id of options.providers) {
     const policy = policyFor(options, id);
-    if (requests < policy.fallbackAt) continue;
-    if (!folds.has(policy.fallbackAt)) {
-      const cut = localCut(itemsOf(body, ctx.protocol), policy.fallbackAt);
-      folds.set(policy.fallbackAt, { cut, remaining: historyReplies(body, ctx.protocol, cut) + 1 });
+    const plan = policy.localOnly && contextPlan;
+    if (!plan && requests < policy.fallbackAt) continue;
+    const key = plan || policy.fallbackAt;
+    if (!folds.has(key)) {
+      const cut = plan ? plan.cut : localCut(items, policy.fallbackAt);
+      folds.set(key, { cut, remaining: historyReplies(body, ctx.protocol, cut) + 1 });
     }
-    const { cut, remaining } = folds.get(policy.fallbackAt);
+    const { cut, remaining } = folds.get(key);
     const session = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, letter => {
       const digit = Math.floor(Math.random() * 16);
       return (letter === 'x' ? digit : (digit & 3) | 8).toString(16);
     });
-    const compact = cut && remaining < requests ? { local: true, cut, handoff: policy.localOnly } : undefined;
+    const compact = plan || (cut && remaining < requests ? { local: true, cut, handoff: policy.localOnly } : undefined);
     patches[id] = { session, requests: remaining, compact };
   }
   return { providers: options.providers, localProviders: options.localProviders, roundLimit: options.roundLimit, requests, patches };

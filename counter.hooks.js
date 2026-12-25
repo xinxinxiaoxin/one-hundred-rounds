@@ -3,6 +3,7 @@ import { MARKER, optionsOf, policyFor, handles, directProviderOf, hookWaitMs, co
 import { createStore, digest } from './lib/state.mjs';
 import { modelContext, summarize, matchesSummary, applySummary, summaryPrefix, localFold } from './lib/compact.mjs';
 import { detectRejection } from './lib/limit.mjs';
+import { contextFold } from './lib/tokens.mjs';
 
 const store = createStore();
 const groupSummaries = new Map();
@@ -48,7 +49,7 @@ function patchFor(state, history, policy) {
   return {
     requests: pinnedBatch ? state.requests : Math.max(state.requests, remaining),
     session: state.upstreamSession,
-    compact: compact?.local && remaining === replies ? undefined : compact,
+    compact: compact?.local && !compact.textLimit && remaining === replies ? undefined : compact,
   };
 }
 
@@ -59,9 +60,10 @@ function newSession() {
 function matchingState(state, history, policy) {
   if (!Number.isSafeInteger(state?.requests) || state.requests < 0) return newSession();
   if (policy.localOnly) delete state.ready;
+  if ((!policy.localOnly || !policy.localContextK) && ['context-usage', 'context-limit'].includes(state.exhausted)) delete state.exhausted;
   const compact = state.compact;
   if (compact) {
-    const key = compact.prefix + '/' + compact.cut + (compact.local ? '/local' : '/summary');
+    const key = compact.prefix + '/' + compact.cut + '/' + (compact.through || 0) + (compact.local ? '/local' : '/summary');
     if (!history.matches.has(key)) history.matches.set(key, matchesSummary(history.items, compact));
     if (!history.matches.get(key)) return newSession();
     // Re-evaluate the full client history for a local cut saved under the old 97 rule.
@@ -82,12 +84,17 @@ function folded(history, policy) {
   return history.folds.get(policy.fallbackAt);
 }
 
+function contextPlan(history, policy, state, patch, due) {
+  const forced = state.exhausted === 'context-limit' || state.exhausted === 'context-usage';
+  return contextFold(history, policy, due ? undefined : patch.compact, forced);
+}
+
 function compactedState(history, summary, exhausted, policy) {
   const state = newSession();
   // Session-only turns can have no earlier reply to replace. In particular,
   // keep a Responses continuation's previous_response_id in this case.
   if (history.replies && (summary.cut || policy.localOnly)) {
-    const trigger = exhausted === true ? 'provider-limit' : exhausted || `round-${policy.fallbackAt}`;
+    const trigger = exhausted === true ? 'provider-limit' : exhausted || summary.trigger || `round-${policy.fallbackAt}`;
     state.compact = { ...summary, triggeredAt: Date.now(), trigger };
     if (policy.localOnly) state.compact.handoff = true;
   }
@@ -124,10 +131,12 @@ async function prepareDirect(id, window, history, ctx, mark, options, deadline) 
       mark.backupModel = options.backupModel;
     }
   } else {
-    if (state.exhausted || patch.requests + 1 >= options.fallbackAt) {
+    const due = state.exhausted || patch.requests + 1 >= options.fallbackAt;
+    const plan = contextPlan(history, options, state, patch, due);
+    if (due || plan) {
       const summary = options.backupModel
         ? await directSummary(history, ctx, state, options, deadline)
-        : folded(history, options);
+        : plan || folded(history, options);
       state = compactedState(history, summary, state.exhausted, options);
       patch = patchFor(state, history, options);
     }
@@ -155,11 +164,13 @@ function prepareGroup(window, history, mark, options) {
     // Older versions saved only the confirmed and pending counts separately.
     const reserved = member.reservedRequests ?? (member.requests + (member.pending || 0));
     let requests = Math.max(patch.requests, reserved);
-    if (member.exhausted || requests + 1 >= policy.fallbackAt) {
+    const due = member.exhausted || requests + 1 >= policy.fallbackAt;
+    const plan = contextPlan(history, policy, member, patch, due);
+    if (due || plan) {
       const ready = member.ready;
       const usable = policy.backupModel && ready?.model === policy.backupModel && (ready.fallbackAt ?? 100) === policy.fallbackAt
         && matchesSummary(history.items, ready);
-      const summary = usable ? ready : folded(history, policy);
+      const summary = usable ? ready : plan || folded(history, policy);
       member = compactedState(history, summary, member.exhausted, policy);
       patch = patchFor(member, history, policy);
       requests = patch.requests;
@@ -195,7 +206,7 @@ export async function onRequest(body, ctx) {
       };
       const mark = {
         key, native: compacting(body, ctx), providers: options.providers, localProviders: options.localProviders,
-        roundLimit: options.roundLimit, patches: {}, context: 0, directProvider,
+        roundLimit: options.roundLimit, localContextK: options.localContextK, patches: {}, context: 0, directProvider,
       };
       if (protocol === 'chat' && window.chat) {
         for (const member of Object.values(window.providers)) {
@@ -255,6 +266,15 @@ function scheduleSummary(mark, state, provider, request, protocol, options) {
   });
 }
 
+function contextUsage(usage, provider, options, protocol) {
+  if (!usage || !options.localContextK || !options.localProviders.includes(provider)) return;
+  let tokens = Number(usage.input_tokens ?? usage.prompt_tokens ?? 0) + Number(usage.output_tokens ?? usage.completion_tokens ?? 0);
+  if (protocol === 'anthropic') tokens += Number(usage.cache_creation_input_tokens || 0) + Number(usage.cache_read_input_tokens || 0);
+  if (Math.max(tokens, Number(usage.total_tokens || 0)) >= options.localContextK * 1000) {
+    return { provider, trigger: 'context-usage' };
+  }
+}
+
 export async function onResponse(reply, ctx) {
   const request = ctx.request || {};
   const mark = markerFrom(request);
@@ -262,10 +282,11 @@ export async function onResponse(reply, ctx) {
   const options = optionsOf(ctx.options);
   if (!options.enabled) return;
   const failed = ctx.success === false || Boolean(reply?.error);
-  const reported = reply?.usage?.[MARKER]?.provider;
-  if (!failed && (mark.native || mark.directProvider || !options.providers.includes(reported))) return;
+  const reported = reply?.usage?.[MARKER]?.provider || mark.directProvider;
+  const highUsage = !failed && !mark.native && contextUsage(reply?.usage, reported, options, ctx.protocol);
+  if (!failed && !highUsage && (mark.native || mark.directProvider || !options.providers.includes(reported))) return;
   // Queue before reading the ledger so an immediate retry observes this result.
-  const rejection = failed && detectRejection(reply, ctx, mark);
+  const rejection = failed ? detectRejection(reply, ctx, mark) : highUsage;
   await store.update(mark.key, async window => {
     const recovery = await rejection;
     const provider = failed ? recovery?.provider : reported;

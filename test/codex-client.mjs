@@ -31,7 +31,8 @@ function reply(res, body, output) {
 
 const message = text => ({ id: `msg_${randomUUID()}`, type: 'message', role: 'assistant', status: 'completed', phase: 'final_answer', content: [{ type: 'output_text', text, annotations: [] }] });
 
-export async function runCodex({ directory, base, env, setHandler, localV2 = false }) {
+export async function runCodex({ directory, base, env, setHandler, localV2 = false, largeParent = false }) {
+  const imageCount = largeParent ? 2 : 102;
   const clientHome = path.join(directory, 'codex-home');
   const temp = path.join(directory, 'codex-temp');
   const work = path.join(directory, 'client-work');
@@ -39,7 +40,7 @@ export async function runCodex({ directory, base, env, setHandler, localV2 = fal
   await mkdir(temp);
   await mkdir(work);
   const tile = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAAlSURBVChTfcixDQAADMIw/n+aziRSBy9O0v4UpCAFKUhBClKsA0NXf4GI4kbyAAAAAElFTkSuQmCC', 'base64');
-  const imagePaths = Array.from({ length: 102 }, (_, i) => path.join(work, `tile-${i + 1}.png`));
+  const imagePaths = Array.from({ length: imageCount }, (_, i) => path.join(work, `tile-${i + 1}.png`));
   await Promise.all(imagePaths.map(file => writeFile(file, tile)));
   await writeFile(path.join(clientHome, 'config.toml'), `model = "${localV2 ? 'localonly' : 'selected'}/model"
 model_provider = "fixture"
@@ -84,6 +85,11 @@ supports_websockets = false
       }
       if (!traffic.length) await writeFile(path.join(directory, 'codex-tools.json'), JSON.stringify(tools, null, 2));
       const isChild = Boolean(req.headers['x-openai-subagent']);
+      if (largeParent && (isChild || spawned)) {
+        assert.ok(text.includes('PARENT_LOG_START') && text.includes('PARENT_LOG_END'), 'Parent context missing');
+        assert.ok(text.includes('omitted') && text.length < 200000, 'Large history reached the upstream');
+        if (isChild) assert.ok(text.includes('ROUNDGUARD_CHILD'), 'Fork assignment missing');
+      }
       if (isChild && text.includes('[Local handoff')) firstHandoff ??= steps + 1;
       traffic.push({ key, count: body.input?.length, subagent: req.headers['x-openai-subagent'], metadata: body.client_metadata, session: req.headers.session_id, compact: text.includes('CONTEXT CHECKPOINT COMPACTION.') });
       if (compacting(body, { protocol: 'responses', path: req.url })) {
@@ -101,9 +107,14 @@ supports_websockets = false
         spawned = true;
         const assignment = 'ROUNDGUARD_CHILD. Run read-only fixture steps until the fixture returns its final result, then return it.';
         const args = localV2 ? { task_name: 'fixture', message: assignment, fork_turns: 'all' } : { message: assignment, fork_context: false };
-        reply(res, body, [call(spawnTool, args)]);
+        const output = [call(spawnTool, args)];
+        if (largeParent) {
+          const log = Array.from({ length: 50600 }, (_, index) => String(100000 + index) + ' file processed').join('\n');
+          output.unshift({ ...message('PARENT_LOG_START\n' + log + '\nPARENT_LOG_END'), phase: 'commentary' });
+        }
+        reply(res, body, output);
       } else if (isChild) {
-        if (steps++ < 102) {
+        if (steps++ < imageCount) {
           const tool = tools.find(tool => /(^|__)view_image$/.test(tool.name));
           const imageCall = call(tool, { path: imagePaths[steps - 1] });
           expectedImages.add(imageCall.call_id);
@@ -150,12 +161,17 @@ supports_websockets = false
   if (failure) throw failure;
   assert.equal(code, 0, stderr.slice(-2000) + output.slice(-3000));
   assert.ok(childDone && parentReceived && output.includes(childResult), '父会话未实际收到子代理的唯一结果。' + output.slice(-4000));
-  assert.equal(receivedImages.size, 102, '客户端返回成功图片的不同调用数');
+  assert.equal(receivedImages.size, imageCount, '客户端返回成功图片的不同调用数');
   const parentKeys = new Set(traffic.filter(row => !row.subagent).map(row => row.key));
   const childKeys = new Set(traffic.filter(row => row.subagent).map(row => row.key));
   assert.ok(parentKeys.size && childKeys.size && [...childKeys].every(key => !parentKeys.has(key)), 'Codex 父子代理共用了上游计数窗口');
   if (localV2) {
     assert.equal(compactions, 0);
+    if (largeParent) {
+      assert.equal(childKeys.size, 1);
+      console.log('PASS Codex V2 子代理继承 253K 父历史，首请求折叠，连续执行两个工具并交回结果');
+      return;
+    }
     assert.ok(firstHandoff && firstHandoff <= 32, 'V2 child missed local folding');
     assert.ok(childKeys.size >= 3, 'V2 child did not continue through multiple folds');
     console.log('PASS Codex V2 子代理完成 102 次工具续接并交回结果，首次本地交接轮次', firstHandoff, '独立子窗口数', childKeys.size);

@@ -92,7 +92,7 @@
       <section aria-labelledby="local-title">
         <div class="heading">
           <h2 id="local-title">仅本地折叠</h2>
-          <button id="reset-local" type="button" title="恢复第 95 轮本地折叠">恢复默认</button>
+          <button id="reset-local" type="button" title="恢复第 95 轮或上下文达到 245K 时折叠">恢复默认</button>
         </div>
         <div class="list">
           <details id="local-provider-picker">
@@ -117,6 +117,13 @@
               <p class="hint" id="local-help">发送请求前直接折叠历史，跳过原生压缩提醒和备用摘要模型。</p>
             </div>
             <span class="round-field">第<input id="local-at" type="number" inputmode="numeric" min="3" step="1" required aria-describedby="local-help local-error">轮</span>
+          </div>
+          <div class="row timing">
+            <div>
+              <strong><label for="local-context-k">上下文阈值</label></strong>
+              <p class="hint" id="context-help">发送前估算输入，含子代理继承的历史。轮次和上下文先到哪项就折叠。1K 为 1,000 tokens，填 0 关闭此项。</p>
+            </div>
+            <span class="round-field"><input id="local-context-k" type="number" inputmode="numeric" min="0" step="1" required aria-describedby="context-help local-error">K</span>
           </div>
         </div>
         <p class="caption" id="local-error" role="alert" hidden>折叠轮次请填写从 3 开始的整数。</p>

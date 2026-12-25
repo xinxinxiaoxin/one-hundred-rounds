@@ -275,6 +275,21 @@ try {
   const localHistory = [inherited[0], command, result, ...inherited.slice(1, 19)];
   const localSession = 'unsupported-compact';
   const localModel = 'localonly/model';
+  const largeLog = text => [inherited[0], command, { ...result, output: text }, ...inherited.slice(1, 9)];
+  const largeWindow = 'context-window';
+  const under = largeLog(' hello'.repeat(244000));
+  assert.equal((await ask('responses', localModel, under, largeWindow)).status, 200);
+  const underKey = captures.at(-1).body.prompt_cache_key;
+  assert.doesNotMatch(JSON.stringify(captures.at(-1).body.input), /Local handoff/);
+  const over = largeLog(' x'.repeat(251000));
+  assert.equal((await ask('responses', localModel, over, largeWindow)).status, 200);
+  const foldedWindow = captures.at(-1).body;
+  assert.notEqual(foldedWindow.prompt_cache_key, underKey);
+  assert.match(JSON.stringify(foldedWindow.input), /Local handoff.*omitted/s);
+  assert.ok(JSON.stringify(foldedWindow.input).length < 150000);
+  assert.equal((await ask('responses', localModel, [...over, ...inherited.slice(1, 3)], largeWindow)).status, 200);
+  assert.equal(captures.at(-1).body.prompt_cache_key, foldedWindow.prompt_cache_key);
+  console.log('PASS 低轮次主会话 244K 放行，251K 发送前本地折叠，下一轮复用折叠后的窗口');
   const original = await ask('responses', localModel, localHistory, localSession);
   assert.equal(original.status, 200);
   const prior = captures.length;
@@ -484,6 +499,10 @@ try {
     const { runCodex } = await import('./codex-client.mjs');
     const before = captures.length;
     await runCodex({ directory, base, env, localV2, setHandler: handler => { clientHandler = handler; } });
+    if (localV2) {
+      const large = await mkdtemp(path.join(directory, 'large-parent-'));
+      await runCodex({ directory: large, base, env, localV2, largeParent: true, setHandler: handler => { clientHandler = handler; } });
+    }
     if (localV2) assert.ok(!captures.slice(before).some(row => row.body.instructions?.includes('Summarize this coding conversation')));
     clientHandler = undefined;
   }
