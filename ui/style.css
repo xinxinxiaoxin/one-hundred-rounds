@@ -134,7 +134,7 @@ input[type="checkbox"] { flex: none; width: 15px; height: 15px; margin: 0; accen
 [data-theme="dark"] :is(#model-warning, #timing-warning, #local-warning) { color: var(--magpie-amber, #f1bb67); }
 
 .round-field { display: flex; flex: none; gap: 7px; align-items: center; color: var(--muted); font-size: 12px; }
-button, input[type="search"], input[type="number"], select {
+button, input[type="search"], input[type="number"], input[type="text"], select {
   color: inherit;
   background: var(--pane);
   font: inherit;
@@ -144,7 +144,11 @@ button, input[type="search"], input[type="number"], select {
   border: 1px solid var(--line);
   padding: 3px 10px;
 }
-input[type="search"], select { width: 100%; min-width: 0; background: var(--control); height: 30px; border-color: transparent; }
+input[type="search"], input[type="text"], select { width: 100%; min-width: 0; background: var(--control); height: 30px; border-color: transparent; }
+.agent-controls { display: grid; gap: 9px; }
+.agent-controls label { display: grid; grid-template-columns: 80px minmax(0, 1fr); align-items: center; font-size: 12px; }
+#ua-error { color: var(--magpie-red, #b73137); }
+.agent-controls input[aria-invalid="true"] { border-color: var(--magpie-red, #b73137); }
 .round-field input {
   width: 78px;
   height: 30px;
@@ -157,8 +161,8 @@ input[type="search"], select { width: 100%; min-width: 0; background: var(--cont
   border-color: transparent;
 }
 .round-field input[aria-invalid="true"] { border-color: var(--magpie-red, #b73137); }
-#local-summary { flex: none; width: 132px; margin-left: auto; }
-#local-summary-help { overflow-wrap: anywhere; }
+#native-summary, #local-summary { flex: none; width: 132px; margin-left: auto; }
+#native-summary-help, #local-summary-help { overflow-wrap: anywhere; }
 input::placeholder { color: var(--muted); opacity: 1; }
 input[type="search"] { caret-color: var(--accent); }
 button, select { cursor: pointer; }

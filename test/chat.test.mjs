@@ -54,7 +54,9 @@ test('Chat summary retains system instructions and complete tool exchanges', asy
   const { body } = route(marked, ctx);
   assert.equal(body.messages[0].role, 'system');
   assert.equal(body.messages[1].content, 'Complete the task.');
-  assert.equal(summaries.length, 0);
+  assert.equal(summaries.length, 1);
+  assert.equal(summaries[0].model, 'selected/model');
+  assert.ok(summaries[0].input[0].content[0].text.includes('Read 0-0'));
   assert.ok(historyReplies(body, 'chat') < 95);
   assert.ok(JSON.stringify(body.messages).includes('Read 0-0'));
   assert.equal(body.messages.at(-1).content, 'Continue the task.');
@@ -112,7 +114,7 @@ test('Chat conversation and child session IDs retain separate counts', async () 
 test('Chat images reach the summary model as image inputs', async () => {
   const messages = history(15);
   messages[1].content = [{ type: 'text', text: 'Read this image.' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==', detail: 'low' } }];
-  await summarize({ messages }, 'chat', undefined, 'selected/model', AbortSignal.timeout(1000));
+  await summarize({ body: { messages }, protocol: 'chat', model: 'selected/model', signal: AbortSignal.timeout(1000) });
   const parts = summaries.at(-1).input[0].content;
   assert.deepEqual(parts[1], { type: 'input_image', image_url: 'data:image/png;base64,AA==', detail: 'low' });
   assert.ok(!parts[0].text.includes('base64'));

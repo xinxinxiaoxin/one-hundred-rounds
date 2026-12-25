@@ -19,7 +19,7 @@ globalThis.fetch = async (url, init) => {
   }
   const body = JSON.parse(init.body);
   return new Promise(resolve => summaries.push({
-    body,
+    body, headers: init.headers,
     finish: (text = 'Saved task') => resolve(Response.json({ output: [{ type: 'message', content: [{ type: 'output_text', text }] }] })),
     fail: () => resolve(Response.json({ error: { message: 'unavailable' } }, { status: 503 })),
   }));
@@ -224,14 +224,93 @@ test('group continuations with no visible replies preserve the previous response
   assert.equal(summaries.length, start);
 });
 
+function confirmWorker(ctx, request) {
+  return hooks.onResponse({ usage: { [MARKER]: { provider: 'chosen', model: 'model' } } }, { ...ctx, request, success: true });
+}
+
+test('a concurrent group rollover schedules one handoff even if its second attempt finishes first', async () => {
+  const ctx = context('parallel-handoff');
+  Object.assign(ctx.options, { localProviders: ['chosen'], localAt: 92 });
+  const start = summaries.length;
+  const [first, second] = await Promise.all([group(ctx, history(91)), group(ctx, history(91))]);
+  await confirmWorker(ctx, second);
+  await confirmWorker(ctx, first);
+  const task = await until(() => summaries[start]);
+  task.finish('<handoff>Worker has completed the build.</handoff>');
+  await until(async () => (await stateOf(first[MARKER].key)).compact?.text);
+  const next = await group(ctx, history(92));
+  assert.match(next[MARKER].patches.chosen.compact.text, /completed the build/);
+  assert.equal(summaries.length, start + 1);
+});
+
+test('a late group handoff and a new large tool result use the same summary call', async () => {
+  const ctx = context('late-then-over');
+  Object.assign(ctx.options, { localProviders: ['chosen'], localAt: 8, localContextK: 10 });
+  const start = summaries.length;
+  const previous = await group(ctx, history(6));
+  await confirmWorker(ctx, previous);
+  const task = await until(() => summaries[start]);
+  const input = history(7);
+  input.push({ type: 'function_call', call_id: 'run', name: 'test', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'run', output: ' log'.repeat(20000) });
+  const over = await group(ctx, input);
+  const patch = over[MARKER].patches.chosen;
+  assert.equal(patch.compact.trigger, 'context-10k');
+  assert.equal(patch.compact.text, undefined);
+  await confirmWorker(ctx, over);
+  task.finish('<handoff>Keep build 17.</handoff>');
+  await until(async () => summaries.length > start + 1 || (await stateOf(previous[MARKER].key)).compact?.text);
+  assert.equal(summaries.length, start + 1);
+  const next = (await group(ctx, input))[MARKER].patches.chosen;
+  assert.equal(next.session, patch.session);
+  assert.match(next.compact.text, /build 17/);
+  assert.equal(next.compact.textLimit, patch.compact.textLimit);
+});
+
+test('group context pressure preserves the prepared handoff both at rollover and later', async () => {
+  for (const atRollover of [false, true]) {
+    const ctx = context('combined-' + atRollover);
+    Object.assign(ctx.options, { localProviders: ['chosen'], localAt: 8, localContextK: 10 });
+    const start = summaries.length;
+    const earlier = await group(ctx, history(6));
+    const key = earlier[MARKER].key;
+    await confirmWorker(ctx, earlier);
+    (await until(() => summaries[start])).finish('<handoff>Previous decision: use build 17.</handoff>');
+    await until(async () => (await stateOf(key)).ready?.text);
+    if (!atRollover) await confirmWorker(ctx, await group(ctx, history(7)));
+    const input = history(atRollover ? 7 : 8);
+    input.at(-2).content = ' log'.repeat(20000);
+    const over = await group(ctx, input);
+    const compact = over[MARKER].patches.chosen.compact;
+    assert.equal(compact.trigger, 'context-10k');
+    await confirmWorker(ctx, over);
+    if (atRollover) {
+      assert.match(compact.text, /build 17/);
+      assert.equal(summaries.length, start + 1);
+    } else {
+      const second = await until(() => summaries[start + 1]);
+      assert.match(second.body.input[0].content[0].text, /build 17/);
+      second.finish('<handoff>Build 17 tested.</handoff>');
+      await until(async () => (await stateOf(key)).compact?.text);
+    }
+    const next = await group(ctx, input);
+    assert.match(next[MARKER].patches.chosen.compact.text, /build 17/i);
+    assert.equal(next[MARKER].patches.chosen.session, over[MARKER].patches.chosen.session);
+  }
+});
+
 test('a pending confirmed model can finish a group handoff after rollover without another call', async () => {
   const ctx = context('current-group');
+  ctx.state = {};
+  ctx.headers = new Headers({ 'user-agent': 'current-worker/2.0' });
   Object.assign(ctx.options, { localProviders: ['chosen'], localAt: 92 });
   const start = summaries.length;
   const confirm = request => hooks.onResponse({ usage: { [MARKER]: { provider: 'chosen', model: 'worker' } } }, { ...ctx, request, success: true });
   const earlier = await group(ctx, history(90));
+  delete ctx.headers;
   await confirm(earlier);
   const task = await until(() => summaries[start]);
+  assert.equal(task.headers['user-agent'], 'current-worker/2.0');
   assert.equal(task.body.model, 'chosen/worker');
   const rollover = await group(ctx, history(91));
   const { key, patches } = rollover[MARKER];

@@ -235,6 +235,7 @@ try {
   const pluginSettings = { plugins: [{ spec: pluginRoot, options: {
     enabled: true, providers: ['selected', 'chatselected'], roundLimit: 95, fallbackAt: 97, backupModel: 'backup/model',
     localProviders: ['localonly'], localAt: 32,
+    summaryUserAgents: { codex: 'fixture-codex/1.0', claude: 'fixture-claude/1.0', antigravity: 'fixture-antigravity/1.0' },
     gatewayTimeoutMs: Number(process.env.ROUND_GUARD_HOOK_BUDGET || 30000),
   } }] };
   await json(path.join(config, 'plugins.json'), pluginSettings);
@@ -294,6 +295,7 @@ try {
   assert.equal(captures.length, beforeContext + 2);
   const handoffRequest = captures[beforeContext];
   assert.equal(handoffRequest.path, '/localonly/v1/responses');
+  assert.equal(handoffRequest.headers['user-agent'], captures.at(-1).headers['user-agent']);
   assert.equal(handoffRequest.body.model, 'model');
   assert.equal(handoffRequest.body.tools, undefined);
   assert.ok(handoffRequest.body.input[0].content[0].text.includes('omitted'));
@@ -307,6 +309,7 @@ try {
   await ask('responses', 'group/localgroup', inherited.slice(0, 61), 'model-group');
   for (let attempt = 0; attempt < 80 && captures.length < beforeGroup + 2; attempt++) await delay(25);
   assert.equal(captures.length, beforeGroup + 2, '路由组在确认实际成员后应预备一次摘要');
+  assert.equal(captures.at(-1).headers['user-agent'], captures[beforeGroup].headers['user-agent']);
   assert.equal(captures.at(-1).path, '/localonly/v1/responses');
   assert.equal(captures.at(-1).body.model, 'model');
   await delay(100);
@@ -356,6 +359,7 @@ try {
       assert.ok(upstreamKey);
       if (lastKey && lastKey !== upstreamKey) {
         assert.ok(captures.slice(before).some(row => row.body.instructions?.includes('Summarize this coding conversation')), '上游窗口只能在摘要成功后更新');
+        assert.equal(captures[before].headers['user-agent'], captures.at(-1).headers['user-agent']);
       }
       lastKey = upstreamKey;
       forwardedWindows.add(upstreamKey);
@@ -477,7 +481,31 @@ try {
   assert.equal(denied.status, 200, JSON.stringify(denied));
   assert.ok(JSON.stringify(captures.at(-1).body.input).includes('Earlier conversation records'));
   console.log('PASS 备用模型 403 后同一次请求本地折叠');
-  pluginSettings.plugins[0].options.backupModel = '';
+  const settings = pluginSettings.plugins[0].options;
+  Object.assign(settings, { backupModel: '', timingVersion: 1, roundLimit: 92, fallbackAt: 95 });
+  summaryFailureStatus = 0;
+  await json(path.join(config, 'plugins.json'), pluginSettings);
+  await delay(1500);
+  for (const protocol of ['responses', 'anthropic', 'chat']) {
+    const session = 'native-ua-' + protocol;
+    const before = captures.length;
+    for (let turn = 92; turn <= 95; turn++) {
+      const response = await ask(protocol, 'selected/model', inherited.slice(0, turn * 2 - 1), session, true);
+      assert.equal(response.status, 200);
+      const field = { responses: 'total_tokens', anthropic: 'input_tokens', chat: 'prompt_tokens' }[protocol];
+      assert.equal(response.body.usage[field] > 200000, turn < 95);
+      assert.equal(captures.length - before, turn === 95 ? 5 : turn - 91);
+    }
+    const summary = captures.at(-2);
+    assert.ok(summary.body.instructions.includes('<handoff>'));
+    assert.equal(summary.body.model, 'model');
+    assert.equal(summary.body.prompt_cache_key, undefined);
+    assert.equal(summary.headers['user-agent'], captures[before].headers['user-agent']);
+    assert.equal(captures.at(-1).headers['user-agent'], summary.headers['user-agent']);
+    assert.match(JSON.stringify(captures.at(-1).body), /MODEL_HANDOFF_OK/);
+    console.log('PASS', protocol, '92–94 轮提醒，第 95 轮使用当前模型，摘要与任务 UA 一致');
+  }
+  Object.assign(settings, { nativeSummary: 'code', roundLimit: 95, fallbackAt: 100 });
   await json(path.join(config, 'plugins.json'), pluginSettings);
   await delay(1500);
   const earlyHistory = inherited.slice(0, 51);
@@ -521,6 +549,12 @@ try {
   const { runMixed } = await import('./mixed-host.mjs');
   await runMixed({ ask, captures });
   const localV2 = process.env.ROUND_GUARD_CODEX_V2 === '1';
+  if (localV2) {
+    delete settings.summaryUserAgents;
+    await json(path.join(config, 'settings.json'), { requestArchive: true, requestArchiveLocal: true, sessionReads: { asked: true, all: false, agents: {} } });
+    await json(path.join(config, 'plugins.json'), pluginSettings);
+    await delay(1500);
+  }
   if (process.env.ROUND_GUARD_CODEX === '1' || localV2) {
     const { runCodex } = await import('./codex-client.mjs');
     for (const largeParent of localV2 ? [false, true] : [false]) {
@@ -532,6 +566,7 @@ try {
       assert.equal(summaries.length, folds, 'V2 每次折叠应单独生成一次摘要');
       for (const summary of summaries) {
         assert.equal(summary.path, '/localonly/v1/responses');
+        assert.equal(summary.headers['user-agent'], captures[before].headers['user-agent'], 'V2 摘要应沿用本次 Codex 会话的 UA');
         assert.equal(summary.body.model, 'model');
         assert.ok(summary.body.instructions.includes('<handoff>'));
       }

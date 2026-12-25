@@ -8,7 +8,9 @@ import { MARKER, CODEX_COMPACT, compacting, historyReplies, windowIdentity, hook
 import * as middleware from '../guard.middleware.js';
 import { modelContext, summaryPrefix, matchesSummary } from '../lib/compact.mjs';
 import { detectRejection } from '../lib/limit.mjs';
+import { recentClientAgents, summaryUA } from '../lib/user-agent.mjs';
 import { contextTokens } from '../lib/context.js';
+import { contextFold } from '../lib/tokens.mjs';
 import { countTokens } from 'gpt-tokenizer/encoding/o200k_base';
 
 process.env.XDG_CONFIG_HOME = await mkdtemp(join(tmpdir(), 'one-hundred-regressions-'));
@@ -16,11 +18,16 @@ const hooks = await import('../counter.hooks.js');
 const realFetch = globalThis.fetch;
 let summaryDelay = 0;
 const summaryCalls = [];
+const summaryHeaders = [];
 globalThis.fetch = async (url, init) => {
-  if (url.endsWith('/v1/models')) return Response.json({ data: [{ id: 'selected/model', context_window: 200000 }, { id: 'group/rotation', context_window: 200000 }] });
+  if (url.endsWith('/v1/models')) return Response.json({ data: [
+    { id: 'selected/model', context_window: 200000 }, { id: 'group/rotation', context_window: 200000 },
+    { id: 'local/small', context_window: 16384 },
+  ] });
   if (url.includes('/v1/magpie/accounts')) return Response.json({ data: [{ models: [{ id: 'selected/unlisted', context_window: 800000 }] }] });
   const body = JSON.parse(init.body);
   summaryCalls.push(body);
+  summaryHeaders.push(init.headers);
   if (body.model === 'restricted/model') return Response.json({ error: { message: 'client_not_allowed' } }, { status: 403 });
   if (summaryDelay) await delay(summaryDelay);
   const handoff = body.instructions.includes('<handoff>') && body.model !== 'incomplete/model';
@@ -63,7 +70,7 @@ test('custom timings apply to direct and group requests, including history-only 
           const reply = { usage: { [usage]: 20 } };
           middleware.onResponse(reply, { ...routed.state, status: 200 });
           assert.equal(reply.usage[usage] > 20, round >= 6 && round < 9);
-          assert.equal(JSON.stringify(routed.request[key]).includes('Earlier conversation records'), round === 9);
+          assert.equal(/Earlier conversation records|Model handoff/.test(JSON.stringify(routed.request[key])), round === 9);
           if (request === marked) await hooks.onResponse(reply, { ...ctx, request, success: true });
         }
       }
@@ -145,6 +152,25 @@ test('round 92 requests a single ordinary handoff from the current model and reu
   }
 });
 
+test('tool headers are masked in model requests and retained evidence', async () => {
+  const credentials = { Authorization: 'Basic private-header', Cookie: 'sid=private-id; user=private-user' };
+  const input = [
+    { role: 'user', content: 'Diagnose this error' },
+    { type: 'function_call', name: 'http', call_id: 'http1', arguments: JSON.stringify({ headers: credentials, method: 'GET' }) },
+    { type: 'function_call_output', call_id: 'http1', output: 'ERROR 401\nCookie: sid=private-id; user=private-user\nAuthorization: Basic private-header\nExit code: 1' },
+    ...history(99),
+  ];
+  for (const nativeSummary of ['current', 'backup']) {
+    const ctx = { ...context('sensitive-' + nativeSummary), options: { ...options, nativeSummary } };
+    const marked = await hooks.onRequest({ model: 'selected/model', input }, ctx);
+    const transcript = summaryCalls.at(-1).input[0].content[0].text;
+    assert.match(transcript, /GET.*ERROR 401.*Exit code: 1/s);
+    assert.doesNotMatch(transcript, /private-/);
+    assert.doesNotMatch(marked[MARKER].patches.selected.compact.text, /private-/);
+  }
+  assert.ok(input[1].arguments.includes('private-header'));
+});
+
 test('a large second fold retains the previous model handoff and redacts structured tool secrets', async () => {
   const ctx = { ...context('long-second-fold'), protocol: 'anthropic', options: { localProviders: ['local'], localAt: 8, localContextK: 12 } };
   const messages = history(7);
@@ -211,6 +237,88 @@ test('V2 siblings sharing inherited history use distinct local windows when only
   assert.equal(folded.compact.trigger, 'round-4');
   assert.notEqual(folded.session, first.session);
   assert.equal((await send('sibling', 2)).session, sibling.session);
+});
+
+test('a long history of short replies can use a model when labeled excerpts would grow it', async () => {
+  const ctx = { ...context('short-log'), options: { localProviders: ['local'], localAt: 92, localContextK: 5 } };
+  const input = history(60);
+  for (const item of input) if (item.role === 'assistant') item.content = ' z'.repeat(120);
+  const marked = await hooks.onRequest({ model: 'local/model', input }, ctx);
+  const compact = marked[MARKER].patches.local.compact;
+  assert.equal(compact?.trigger, 'context-5k');
+  assert.match(compact.text, /earlier decision/);
+  const delivered = route(marked, ctx, 'local').request;
+  assert.ok(contextTokens(delivered, delivered.input, countTokens) < 5000);
+});
+
+test('a large fixed instruction leaves only the remaining window for the handoff', async () => {
+  const input = history(8);
+  for (const item of input) if (item.role === 'assistant') item.content = ' z'.repeat(40);
+  const body = { model: 'local/model', instructions: ' go'.repeat(4700), input };
+  for (const localSummary of ['current', 'code']) {
+    const ctx = { ...context('fixed-' + localSummary), options: { localProviders: ['local'], localContextK: 5, localSummary } };
+    const marked = await hooks.onRequest(body, ctx);
+    const compact = marked[MARKER].patches.local.compact;
+    assert.equal(compact?.trigger, 'context-5k');
+    if (localSummary === 'current') assert.match(compact.text, /earlier decision/);
+    const delivered = route(marked, ctx, 'local').request;
+    assert.equal(delivered.instructions, body.instructions);
+    assert.ok(contextTokens(delivered, delivered.input, countTokens) < 5000);
+  }
+});
+
+test('plugin handoffs reserve output within a smaller current or backup model window', async () => {
+  for (const localSummary of ['current', 'backup']) {
+    const ctx = { ...context('small-' + localSummary), options: { localProviders: ['local'], localAt: 92, localSummary, backupModel: 'local/small' } };
+    const input = history(91);
+    input[1].content = ' log'.repeat(40000);
+    const model = localSummary === 'current' ? 'local/small' : 'local/model';
+    const marked = await hooks.onRequest({ model, input }, ctx);
+    const summary = summaryCalls.at(-1);
+    assert.equal(summary.model, 'local/small');
+    assert.ok(contextTokens(summary, summary.input, countTokens) + summary.max_output_tokens < 16384);
+    assert.match(marked[MARKER].patches.local.compact.text, /earlier decision/);
+  }
+});
+
+test('incremental tool output is clipped without losing its call or resetting the turn count', async () => {
+  const ctx = { ...context('delta-output'), options: { localProviders: ['local'], localContextK: 2 } };
+  const body = { model: 'local/model', client_metadata: { 'x-codex-window-id': 'worker:0' }, previous_response_id: 'resp-1',
+    input: [{ type: 'function_call_output', call_id: 'remote-call', output: ' log'.repeat(3000) }] };
+  const marked = await hooks.onRequest(body, ctx);
+  for (const source of [body, marked]) {
+    const delivered = route(source, ctx, 'local').request;
+    assert.equal(delivered.previous_response_id, 'resp-1');
+    assert.equal(delivered.input[0].call_id, 'remote-call');
+    assert.ok(delivered.input[0].output.includes('omitted'));
+    assert.ok(contextTokens(delivered, delivered.input, countTokens) < 2000);
+  }
+  const next = await hooks.onRequest({ ...body, previous_response_id: 'resp-2', input: 'Continue' }, ctx);
+  assert.equal(next[MARKER].patches.local.requests, 2);
+  assert.equal(next[MARKER].patches.local.session, marked[MARKER].patches.local.session);
+});
+
+test('the visible summary counts even when the raw input with an image fits the byte shortcut', () => {
+  const input = history(8);
+  input[0].content = [{ type: 'input_image', image_url: 'fixture' }];
+  input.push({ role: 'user', content: ' ok'.repeat(24) });
+  const body = { input, model: 'local/model' };
+  const visible = { body, items: input, protocol: 'responses', replies: 8, folds: new Map() };
+  const prior = { local: true, cut: 10, text: ' z'.repeat(400) };
+  assert.ok(contextTokens(body, input, text => Buffer.byteLength(text)) < 2000);
+  const plan = contextFold(visible, { pluginFolding: true, localContextK: 2, fallbackAt: 92 }, prior);
+  assert.equal(plan?.trigger, 'context-2k');
+});
+
+test('context checks ignore material already folded when the round is due', async () => {
+  const ctx = { ...context('visible-context'), options: { localProviders: ['local'], localContextK: 2, localAt: 8 } };
+  const input = history(7);
+  input[1].content = ' log'.repeat(12000);
+  const send = values => hooks.onRequest({ model: 'local/model', input: values }, ctx).then(body => body[MARKER].patches.local);
+  const first = await send(input);
+  assert.equal(first.compact.trigger, 'context-2k');
+  const extended = input.concat(history(7).slice(1));
+  assert.equal((await send(extended)).compact.trigger, 'round-8');
 });
 
 test('a V2 fork checks inherited tokens on its first request and counts only the delivered history thereafter', async () => {
@@ -305,6 +413,8 @@ test('an observed context limit or real usage overrides a low estimate only for 
     ['context-usage', { usage: { input_tokens: 244000, output_tokens: 1000 } }],
     ['context-limit', { error: { code: 'context_length_exceeded' } }],
     [undefined, { error: { message: 'A timeout occurred' } }],
+    [undefined, { error: { message: 'Unable to determine the maximum context length. Please try again.' } }],
+    ['context-limit', { error: { message: "This model's maximum context length is 250000 tokens. However, your messages resulted in 251000 tokens." } }],
   ]) {
     const ctx = { ...context('observed-' + trigger), options: { localProviders: ['local'] } };
     const request = await hooks.onRequest(body, ctx);
@@ -522,22 +632,78 @@ test('long handoffs and subagents preserve native encrypted context on the origi
     assert.deepEqual(request.input.slice(-2), input.slice(-2));
     const again = route(await hooks.onRequest(body, ctx), ctx).request;
     assert.deepEqual(again.input, request.input);
-    assert.equal(summaryCalls.length, before);
+    assert.equal(summaryCalls.length, before + (backupModel ? 0 : 1));
+    if (!backupModel) assert.doesNotMatch(JSON.stringify(summaryCalls.at(-1)), /encrypted_content/);
   }
 });
 
-test('default fallback keeps native requests and folds repeated windows without a model call', async () => {
+test('default fallback keeps native requests and uses the current model once per fold', async () => {
   const before = summaryCalls.length;
   const ctx = { ...context('default'), options: { ...options, backupModel: '' } };
   const body = { model: 'selected/model', input: history(99) };
   const native = route(await hooks.onRequest({ ...body, input: [...body.input, { role: 'user', content: CODEX_COMPACT }] }, ctx), ctx);
   assert.equal(native.request.input.length, body.input.length + 1);
+  assert.equal(summaryCalls.length, before);
   for (const turns of [99, 199]) {
     const { request } = route(await hooks.onRequest({ ...body, input: history(turns) }, ctx), ctx);
     assert.ok(historyReplies(request, 'responses') < 95);
     assert.ok(JSON.stringify(request.input).includes(`Step ${turns - 1}`));
+    assert.match(JSON.stringify(request.input), /Model handoff.*earlier decision/);
+    assert.equal(summaryCalls.at(-1).model, body.model);
   }
-  assert.equal(summaryCalls.length, before);
+  assert.equal(summaryCalls.length, before + 2);
+});
+
+test('native-first 92/95 honors the caller UA without copying session headers into either summary path', async () => {
+  const options = { providers: ['selected'], timingVersion: 1, roundLimit: 92, fallbackAt: 95,
+    backupModel: 'backup/model', summaryUserAgents: { codex: 'configured-codex/1', claude: 'configured-claude/2' } };
+  for (const method of ['current', 'backup', 'code']) {
+    const ctx = { ...context('native-ua-' + method), kind: 'subagent', options: { ...options, nativeSummary: method },
+      caller: { agent: 'claude' }, headers: { 'User-Agent': 'real-client-test/1.3', cookie: 'private', 'x-magpie-session': 'history' } };
+    const before = summaryCalls.length;
+    for (let turn = 92; turn <= 95; turn++) {
+      const request = { model: 'selected/model', input: history(turn - 1), prompt_cache_key: 'task-window' };
+      const marked = await hooks.onRequest(request, ctx);
+      const routed = route(marked, ctx);
+      const reply = { usage: { total_tokens: 105 } };
+      middleware.onResponse(reply, { ...routed.state, status: 200 });
+      assert.equal(reply.usage.total_tokens > 200000, turn < 95);
+      assert.equal(summaryCalls.length - before, turn === 95 && method !== 'code' ? 1 : 0);
+      assert.equal(marked[MARKER].patches.selected.compact?.trigger, turn === 95 ? 'round-95' : undefined);
+    }
+    if (method === 'code') continue;
+    const summary = summaryCalls.at(-1);
+    assert.equal(summary.model, method === 'current' ? 'selected/model' : 'backup/model');
+    assert.equal(summary.prompt_cache_key, undefined);
+    assert.deepEqual(summaryHeaders.at(-1), { 'user-agent': 'real-client-test/1.3', 'content-type': 'application/json', authorization: 'Bearer magpie-roundguard-summary' });
+  }
+  assert.equal(await summaryUA({ agent: 'codex', caller: { agent: 'claude' }, options }), 'configured-claude/2');
+  assert.equal(await summaryUA({ agent: 'antigravity', options, userAgent: 'broken\nheader' }), 'antigravity');
+});
+
+test('archived user agents are scoped to one local agent and session', async () => {
+  const dir = join(process.env.XDG_CONFIG_HOME, 'magpie');
+  const archive = '2026-01-02/123456-0123456789abcdef';
+  const row = { agent: 'codex', origin: 'local', session: 'matching', client_ip: '127.0.0.1', status: 200, archive };
+  await mkdir(join(dir, 'request-archive', '2026-01-02'), { recursive: true });
+  const newer = { ...row, archive: '2026-01-02/123457-fedcba9876543210' };
+  const rows = [row, { ...newer, status: 403 }, { ...newer, client_ip: '192.0.2.5' }];
+  await writeFile(join(dir, 'usage.jsonl'), rows.map(entry => JSON.stringify(entry)).join('\n'));
+  const request = { headers: { 'User-Agent': ['actual-fixture/7.5'], Cookie: ['private'] }, body: 'user content' };
+  await writeFile(join(dir, 'request-archive', archive + '.json'), JSON.stringify({ id: archive, call: { agent: row.agent }, request }));
+  await writeFile(join(dir, 'request-archive', newer.archive + '.json'), JSON.stringify({ id: newer.archive, call: { agent: row.agent },
+    request: { headers: { 'User-Agent': ['another-ua/1.0'] }, body: '' } }));
+  assert.deepEqual(await recentClientAgents(), { codex: 'actual-fixture/7.5' });
+  await writeFile(join(dir, 'request-archive', newer.archive + '.json'), JSON.stringify({ id: newer.archive, call: { agent: row.agent },
+    request: { headers: {}, body: '' } }));
+  await writeFile(join(dir, 'usage.jsonl'), [row, newer].map(entry => JSON.stringify(entry)).join('\n'));
+  assert.deepEqual(await recentClientAgents(), { codex: 'actual-fixture/7.5' });
+  assert.equal(await summaryUA(row), 'actual-fixture/7.5');
+  await writeFile(join(dir, 'usage.jsonl'), JSON.stringify(row));
+  assert.equal(await summaryUA(row), 'actual-fixture/7.5');
+  assert.equal(await summaryUA({ ...row, session: 'another' }), 'codex');
+  assert.equal(await summaryUA({ ...row, agent: 'claude' }), 'claude');
+  assert.equal(await summaryUA({ ...row, caller: { agent: 'codex', via: ['remote'] } }), 'codex');
 });
 
 test('a denied backup falls back in the same request and is not retried on continue', async () => {

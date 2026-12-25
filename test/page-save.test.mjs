@@ -145,16 +145,39 @@ test('old fallback settings show round 100 immediately and migrate on the next s
   const page = await settings('', undefined, { roundLimit: 90, fallbackAt: 97 });
   assert.equal(page.element('#round-limit').value, '90');
   assert.equal(page.element('#fallback-at').value, '100');
-  assert.match(page.element('#fallback-title').textContent, /本地折叠/);
+  assert.equal(page.element('#native-summary').value, 'current');
+  assert.match(page.element('#native-summary-help').textContent, /当前对话/);
   assert.equal(page.writes, 0);
   await page.openModels();
   await page.browse('new');
   await page.chooseModel('new/model');
-  assert.match(page.element('#fallback-title').textContent, /备用摘要/);
+  assert.equal(page.element('#native-summary').value, 'current');
+  page.element('#native-summary').change('backup');
+  assert.match(page.element('#native-summary-help').textContent, /new\/model/);
   await page.save();
   assert.equal(page.options.fallbackAt, 100);
   assert.equal(page.options.roundLimit, 90);
   assert.equal(page.options.backupModel, 'new/model');
+  assert.equal(page.options.nativeSummary, 'backup');
+  assert.equal(page.element('#local-summary').value, 'current');
+});
+
+test('summary user agents save independently, merge across pages and can be cleared', async () => {
+  const page = await settings('saved/model');
+  assert.equal(page.element('#native-summary').value, 'backup');
+  page.element('#native-summary').change('current');
+  page.element('#ua-codex').input('bad\r\nvalue');
+  assert.equal(page.element('#save').disabled, true);
+  page.element('#ua-codex').input('  fixture-codex/1.2 (desktop)  ');
+  page.onNextWrite({ summaryUserAgents: { claude: 'fixture-claude/2.0' } });
+  await page.save();
+  const reopened = await settings('', undefined, page.options);
+  assert.equal(reopened.element('#native-summary').value, 'current');
+  assert.equal(reopened.element('#ua-codex').value, 'fixture-codex/1.2 (desktop)');
+  assert.equal(reopened.element('#ua-claude').value, 'fixture-claude/2.0');
+  reopened.element('#ua-codex').input('');
+  await reopened.save();
+  assert.deepEqual(reopened.options.summaryUserAgents, { claude: 'fixture-claude/2.0' });
 });
 
 test('timing edits survive refresh and reopen, including an explicit 97, and can be reset separately', async () => {
@@ -420,6 +443,17 @@ test('a resumed page validates the backup introduced by a competing write and ca
   assert.equal(page.options.backupModel, '');
 });
 
+test('clearing a backup cannot leave another page using an empty native backup', async () => {
+  const page = await settings('saved/model', undefined, { nativeSummary: 'current' });
+  await page.openModels();
+  await page.browse('');
+  page.onNextWrite({ nativeSummary: 'backup' });
+  await page.save();
+  assert.match(page.status, /未保存/);
+  assert.equal(page.options.nativeSummary, 'backup');
+  assert.equal(page.options.backupModel, 'saved/model');
+});
+
 test('adding protection checks the latest backup before writing and preserves the draft while replacing it', async () => {
   const page = await settings('');
   page.options.backupModel = 'disabled/model';
@@ -522,6 +556,7 @@ test('pausing offline keeps unchecking a provider and following the main model p
   page.chooseProvider('existing', false);
   await page.openModels();
   await page.browse('');
+  await page.element('#local-summary').change('code');
   page.directory(null);
   await page.refresh();
   await page.pause();
@@ -529,12 +564,16 @@ test('pausing offline keeps unchecking a provider and following the main model p
   assert.equal(page.options.enabled, false);
   assert.deepEqual(page.options.providers, ['existing']);
   assert.equal(page.options.backupModel, 'saved/model');
+  assert.equal(page.element('#native-summary').value, 'current');
+  assert.equal(page.element('#local-summary').value, 'code');
   page.directory(page.active);
   await page.refresh();
   assert.equal(page.element('#save').disabled, false);
   await page.save();
   assert.deepEqual(page.options.providers, []);
   assert.equal(page.options.backupModel, '');
+  assert.equal(page.options.nativeSummary, 'current');
+  assert.equal(page.options.localSummary, 'code');
 });
 
 test('turning protection back on waits for a valid backup selection', async () => {
@@ -577,7 +616,8 @@ test('an unreadable saved model list still allows picking providers and local fo
   await page.openModels();
   assert.equal(page.element('#model-provider').disabled, false);
   await page.browse('');
-  assert.equal(page.element('#model-selection').textContent, '本地折叠');
+  assert.equal(page.element('#model-selection').textContent, '未指定');
+  assert.equal(page.element('#native-summary').value, 'current');
   await page.save();
   assert.deepEqual(page.options.providers, ['existing', 'new']);
   assert.equal(page.options.backupModel, '');

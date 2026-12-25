@@ -4,7 +4,8 @@ const enabled = $('#enabled');
 const backup = $('#backup-model');
 const modelProvider = $('#model-provider');
 const nativePicker = providerPicker('providers', '');
-const providerPickers = [nativePicker, providerPicker('localProviders', 'local-')];
+const localPicker = providerPicker('localProviders', 'local-');
+const providerPickers = [nativePicker, localPicker];
 const modelPicker = $('#model-picker');
 const modelSearch = $('#model-search');
 const modelHelp = $('#model-help');
@@ -14,6 +15,7 @@ const catalogError = $('#catalog-error');
 const save = $('#save');
 const nativeInput = $('#round-limit');
 const fallbackInput = $('#fallback-at');
+const nativeSummary = $('#native-summary');
 const localInput = $('#local-at');
 const localSummary = $('#local-summary');
 const contextInput = $('#local-context-k');
@@ -21,6 +23,9 @@ const resetTiming = $('#reset-timing');
 const resetLocal = $('#reset-local');
 const timingError = $('#timing-error');
 const localError = $('#local-error');
+const agentInputs = ['codex', 'claude', 'antigravity'].map(agent => [agent, $('#ua-' + agent)]);
+const agentError = $('#ua-error');
+const agentResult = $('#ua-result');
 const defaults = { roundLimit: 95, fallbackAt: 100, localAt: 95, localContextK: 245 };
 const providerChanges = new Map();
 let saved = {};
@@ -50,13 +55,46 @@ function summaryMode(options) {
   return ['code', 'backup'].includes(options.localSummary) ? options.localSummary : 'current';
 }
 
-function displayThresholds() {
+function nativeMode(options) {
+  if (['current', 'backup', 'code'].includes(options.nativeSummary)) return options.nativeSummary;
+  return options.backupModel ? 'backup' : 'current';
+}
+
+function savedUA(agent) {
+  const value = saved.summaryUserAgents?.[agent];
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function displayAgents() {
+  for (const [agent, input] of agentInputs) input.value = savedUA(agent);
+  previewAgents();
+}
+
+function previewAgents() {
+  let count = 0;
+  agentError.hidden = true;
+  for (const [, input] of agentInputs) {
+    const value = input.value.trim();
+    const invalid = !/^[\x20-\x7e]{0,1024}$/.test(value) || /^user-agent\s*:/i.test(value);
+    if (invalid) agentError.hidden = false;
+    if (value) count++;
+    input.setAttribute('aria-invalid', String(invalid));
+  }
+  $('#agent-count').textContent = count ? '已填 ' + count + ' 项' : '自动';
+}
+
+function agentEdits() {
+  return agentInputs.filter(([agent, input]) => input.value.trim() !== savedUA(agent));
+}
+
+function displayThresholds({ keepNativeMethod, keepLocalMethod } = {}) {
   const timing = timingOf(saved);
   nativeInput.value = String(timing.roundLimit);
   fallbackInput.value = String(timing.fallbackAt);
+  if (!keepNativeMethod) nativeSummary.value = nativeMode(saved);
   localInput.value = String(timing.localAt);
   contextInput.value = String(timing.localContextK);
-  localSummary.value = summaryMode(saved);
+  if (!keepLocalMethod) localSummary.value = summaryMode(saved);
   previewTiming();
 }
 
@@ -77,7 +115,7 @@ function previewTiming() {
     ? `${range}，每次成功回复后提醒客户端。具体压缩时间由客户端决定。`
     : '客户端收到提醒后决定何时压缩。';
   $('#timing-warning').hidden = !timingError.hidden || fallback <= 100;
-  resetTiming.disabled = start === defaults.roundLimit && fallback === defaults.fallbackAt;
+  resetTiming.disabled = start === defaults.roundLimit && fallback === defaults.fallbackAt && nativeSummary.value === 'current';
   const local = Number(localInput.value);
   const contextK = Number(contextInput.value);
   const invalidLocal = !Number.isSafeInteger(local) || local < 3;
@@ -108,15 +146,16 @@ function showStatus(text, error = false) {
 }
 
 function choicesChanged() {
-  return providerChanges.size > 0 || selectedModel !== (saved.backupModel || '') || localSummary.value !== summaryMode(saved);
+  return providerChanges.size > 0 || selectedModel !== (saved.backupModel || '')
+    || localSummary.value !== summaryMode(saved) || nativeSummary.value !== nativeMode(saved);
 }
 
 function hasChanges() {
-  return enabled.checked !== (saved.enabled !== false) || choicesChanged() || Object.keys(timingChanges()).length > 0;
+  return enabled.checked !== (saved.enabled !== false) || choicesChanged() || agentEdits().length > 0 || Object.keys(timingChanges()).length > 0;
 }
 
 function updateSaveButton() {
-  save.disabled = !timingError.hidden || !localError.hidden || !hasChanges() || (reading && (enabled.checked || choicesChanged()));
+  save.disabled = !timingError.hidden || !localError.hidden || !agentError.hidden || !hasChanges() || (reading && (enabled.checked || choicesChanged()));
   const hint = $('#switch-hint');
   if (!enabled.checked) hint.textContent = '暂停期间，保留已选供应商和模型。';
   else if (catalog && !providerPickers.some(picker => picker.count)) {
@@ -230,33 +269,32 @@ function renderProviders(picker) {
   filterProviders(picker);
 }
 
+function summaryHelp(method) {
+  if (method === 'code') return '按规则摘录原文，无需额外请求。';
+  if (method === 'backup' && !selectedModel) return '请在「备用摘要模型」选择已启用的模型。';
+  const target = method === 'backup' ? selectedModel : '当前对话的模型';
+  return '由' + target + '生成交接摘要。每次摘要额外请求一次，可能计费。';
+}
+
+function usingBackup() {
+  return localSummary.value === 'backup' || (nativeSummary.value === 'backup' && nativePicker.count > 0);
+}
+
 function modelPreview() {
-  const useBackup = localSummary.value === 'backup';
-  const help = $('#local-summary-help');
-  $('#local-summary-note').hidden = localSummary.value === 'code';
-  if (useBackup) {
-    help.textContent = selectedModel ? '将历史发给上方选定的 ' + selectedModel + '，每次摘要额外请求一次，可能计费。'
-      : '请先在上方「备用摘要模型」选择已启用的模型。';
-  } else {
-    help.textContent = localSummary.value === 'code' ? '按规则摘录原文，无需额外请求。'
-      : '由当前对话的模型生成交接摘要。每次摘要额外请求一次，可能计费。';
-  }
+  $('#local-summary-help').textContent = summaryHelp(localSummary.value);
+  $('#native-summary-help').textContent = summaryHelp(nativeSummary.value);
+  $('#summary-note').hidden = localSummary.value === 'code' && nativeSummary.value === 'code';
   const preview = $('#model-selection');
   const [provider, ...id] = selectedModel.split('/');
   const name = catalog?.providers.find(row => row.id === provider)?.name;
   const modelName = selectedEntry?.name || id.join('/');
-  preview.textContent = name ? `${name} / ${modelName}` : selectedModel || '本地折叠';
+  preview.textContent = name ? `${name} / ${modelName}` : selectedModel || '未指定';
   preview.title = selectedModel || preview.textContent;
   const warning = $('#model-warning');
-  warning.hidden = !catalog || !modelValidationError || (!useBackup && !nativePicker.count && selectedModel === saved.backupModel);
+  warning.hidden = !catalog || !modelValidationError || (!usingBackup() && selectedModel === saved.backupModel);
   warning.textContent = warning.hidden ? '' : modelValidationError;
-  $('#model-disclosure').hidden = !selectedModel;
-  modelHelp.textContent = selectedModel ? '可接手直连模型的原生压缩。' : '本地折叠无需额外调用模型。';
-  $('#fallback-title').textContent = selectedModel ? '备用摘要兜底' : '本地折叠兜底';
-  $('#fallback-help').textContent = selectedModel
-    ? '如果还在原窗口，优先使用备用摘要。摘要失败、超时或尚未就绪时，改用本地折叠。'
-    : '如果还在原窗口，保留指令、助手回复和近期工具记录，摘取较早的长记录。';
-  if (!catalog) modelHelp.textContent = '目录暂不可用';
+  $('#model-disclosure').hidden = nativeSummary.value !== 'backup';
+  modelHelp.textContent = catalog ? '两种模式可分别选用。' : '目录暂不可用';
 }
 
 function filterModels() {
@@ -317,7 +355,7 @@ async function renderModels() {
 
 function setupModelProviders() {
   const choices = document.createDocumentFragment();
-  choices.append(new Option('本地折叠', ''));
+  choices.append(new Option('未指定', ''));
   const selectedProvider = selectedModel.split('/', 1)[0];
   let found = false;
   for (const row of catalog.providers) {
@@ -400,7 +438,7 @@ async function checkSelectedModel(directory, inactive) {
       return checkSelectedModel(directory, inactive);
     }
     selectedEntry = entry;
-    modelValidationError = entry ? '' : `${model} 已停用。请选择其他模型或改用本地折叠。`;
+    modelValidationError = entry ? '' : `${model} 已停用。请选择其他模型或改用当前模型。`;
   } catch (error) {
     if (directory !== catalog || model !== selectedModel) return;
     modelValidationError = `备用模型暂时无法核对。${error.message}`;
@@ -426,7 +464,7 @@ async function loadCatalog({ confirmCurrent = false, saving = false, validateMod
     catalogError.hidden = true;
     applyCatalog(next);
     lockPickers(saving);
-    if (validateModel || nativePicker.count || localSummary.value === 'backup' || selectedModel !== saved.backupModel) await checkSelectedModel(next, inactive);
+    if (validateModel || usingBackup() || selectedModel !== saved.backupModel) await checkSelectedModel(next, inactive);
     if (inactive.length) return `喜鹊已停用 ${inactive.join('、')}，已取消这些待选项。请检查剩余选择后保存。`;
   } catch (error) {
     applyCatalog(undefined);
@@ -467,6 +505,8 @@ modelProvider.addEventListener('change', () => {
     modelValidationError = '';
     selectedModel = '';
     selectedEntry = undefined;
+    if (nativeSummary.value === 'backup') nativeSummary.value = 'current';
+    previewTiming();
     edited();
   }
   return renderModels();
@@ -480,11 +520,43 @@ backup.addEventListener('change', () => {
   edited();
 });
 enabled.addEventListener('change', edited);
-localSummary.addEventListener('change', () => {
-  previewTiming();
-  modelPreview();
-  edited();
+$('#read-agents').addEventListener('click', async () => {
+  fields.disabled = true;
+  save.disabled = true;
+  agentResult.hidden = false;
+  agentResult.textContent = '正在查找最近的本机请求…';
+  try {
+    const values = await requestUserAgents();
+    const found = [];
+    for (const [agent, input] of agentInputs) {
+      if (!values[agent] || input.value.trim() !== savedUA(agent)) continue;
+      input.value = values[agent];
+      found.push(agent);
+    }
+    previewAgents();
+    edited();
+    agentResult.textContent = found.length ? '已填入 ' + found.join('、') + '。核对后保存即可。'
+      : '暂无可填入的 UA。请确认请求已在本机存档，手动编辑中的值会保留。';
+  } catch (error) { agentResult.textContent = error.message; }
+  finally {
+    fields.disabled = false;
+    updateSaveButton();
+  }
 });
+for (const [, input] of agentInputs) {
+  input.addEventListener('input', () => {
+    agentResult.hidden = true;
+    previewAgents();
+    edited();
+  });
+}
+for (const picker of [nativeSummary, localSummary]) {
+  picker.addEventListener('change', () => {
+    previewTiming();
+    modelPreview();
+    edited();
+  });
+}
 $('#paused').addEventListener('change', edited);
 for (const input of [nativeInput, fallbackInput, localInput, contextInput]) {
   input.addEventListener('input', () => {
@@ -493,6 +565,8 @@ for (const input of [nativeInput, fallbackInput, localInput, contextInput]) {
   });
 }
 resetTiming.addEventListener('click', () => {
+  nativeSummary.value = 'current';
+  modelPreview();
   nativeInput.value = String(defaults.roundLimit);
   fallbackInput.value = String(defaults.fallbackAt);
   previewTiming();
@@ -519,14 +593,16 @@ async function refreshCatalog(manual) {
 }
 
 save.addEventListener('click', async () => {
-  if (!timingError.hidden || !localError.hidden) return;
+  if (!timingError.hidden || !localError.hidden || !agentError.hidden) return;
   fields.disabled = true;
   showStatus('正在保存…');
   try {
     const changedEnabled = enabled.checked !== (saved.enabled !== false);
     const changedModel = selectedModel !== (saved.backupModel || '');
     const changedSummary = localSummary.value !== summaryMode(saved);
+    const changedNativeSummary = nativeSummary.value !== nativeMode(saved);
     const timingEdits = timingChanges();
+    const changedAgents = agentEdits();
     const additions = new Set(providerChanges.values());
     additions.delete('');
     let problem;
@@ -537,30 +613,43 @@ save.addEventListener('click', async () => {
         return;
       }
       const updated = { ...current, ...timing, timingVersion: 1 };
+      if (updated.uaLookupAt && Date.now() - updated.uaLookupAt >= 12000) delete updated.uaLookupAt;
+      if (changedAgents.length) {
+        updated.summaryUserAgents = { ...current.summaryUserAgents };
+        for (const [agent, input] of changedAgents) {
+          if (input.value.trim()) updated.summaryUserAgents[agent] = input.value.trim();
+          else delete updated.summaryUserAgents[agent];
+        }
+      }
       if (changedEnabled) updated.enabled = enabled.checked;
       if (problem) return updated; // Retry a pause-only write without applying rejected edits.
       const modes = providerModes(current);
       const method = changedSummary ? localSummary.value : summaryMode(current);
-      const enablingBackup = method === 'backup' && (changedSummary || changedModel || additions.has('localProviders') || (changedEnabled && enabled.checked));
-      const enablingNative = additions.has(nativePicker.key) || (changedEnabled && enabled.checked && [...modes.values()].includes(nativePicker.key));
+      const nativeMethod = changedNativeSummary ? nativeSummary.value : nativeMode(current);
+      const needsBackup = (mode, changed, providerKey) => mode === 'backup' && (changed || changedModel || additions.has(providerKey)
+        || (changedEnabled && enabled.checked && [...modes.values()].includes(providerKey)));
+      const enablingBackup = needsBackup(method, changedSummary, localPicker.key);
+      const enablingNative = needsBackup(nativeMethod, changedNativeSummary, nativePicker.key);
       // A second page may have changed the backup during the bridge cooldown.
       if ((enablingNative || enablingBackup) && !changedModel && selectedModel !== (current.backupModel || '')) {
-        if (enablingBackup) {
+        if (enablingBackup || changedNativeSummary) {
           problem = '其他页面修改了备用摘要模型，请重新打开页面核对。';
           return;
         }
         saved = { ...saved, backupModel: current.backupModel };
+        nativeSummary.value = nativeMethod;
+        previewTiming();
         restoreSavedModel();
       }
       const needsValidModel = selectedModel && (changedModel || enablingNative || enablingBackup);
-      if (enablingBackup && !selectedModel) {
-        problem = '请先选择上方的备用摘要模型，或改用当前模型。';
+      if ((enablingBackup || enablingNative) && !selectedModel) {
+        problem = '请先选择备用摘要模型，或改用当前模型。';
       } else if (!catalog && changedEnabled && choicesChanged()) {
         problem = '目录暂不可用。';
       } else if ((!catalog && choicesChanged()) || additions.size || needsValidModel) {
         showStatus('正在核对已启用的供应商和模型…');
         problem = await loadCatalog({ confirmCurrent: true, saving: true, validateModel: needsValidModel });
-        if (!problem && needsValidModel && (changedModel || enablingBackup || catalog.providers.some(row => modes.get(row.id) === nativePicker.key))) {
+        if (!problem && needsValidModel && (changedModel || changedNativeSummary || enablingBackup || catalog.providers.some(row => modes.get(row.id) === nativePicker.key))) {
           problem = modelValidationError;
         }
       }
@@ -573,6 +662,7 @@ save.addEventListener('click', async () => {
         for (const [id, mode] of modes) updated[mode].push(id);
       }
       if (changedModel) updated.backupModel = selectedModel;
+      if (changedNativeSummary || changedModel) updated.nativeSummary = nativeMethod;
       if (changedSummary) updated.localSummary = method;
       return updated;
     });
@@ -581,6 +671,8 @@ save.addEventListener('click', async () => {
       return;
     }
     saved = result;
+    agentResult.hidden = true;
+    displayAgents();
     if (!problem) providerChanges.clear();
     if ((!problem || !changedModel) && selectedModel !== (saved.backupModel || '')) {
       restoreSavedModel();
@@ -588,7 +680,7 @@ save.addEventListener('click', async () => {
     }
     enabled.checked = saved.enabled !== false;
     $('#paused').checked = !enabled.checked;
-    displayThresholds();
+    displayThresholds({ keepNativeMethod: problem && changedNativeSummary, keepLocalMethod: problem && changedSummary });
     selectionPreview();
     modelPreview();
     if (problem) showStatus(`保护开关已保存，压缩时机已保留。${problem} 供应商和模型选择未保存。`, true);
@@ -604,6 +696,7 @@ async function load() {
   try {
     await magpie.ready;
     saved = await magpie.options.get();
+    displayAgents();
     await initializeCatalog(saved);
     displayThresholds();
     magpie.onVisibility?.(visible => {

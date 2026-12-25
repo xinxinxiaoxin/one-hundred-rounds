@@ -54,6 +54,18 @@ async function initializeCatalog(saved) {
   catalogId = options.catalogId;
 }
 
+async function requestUserAgents() {
+  const uaLookupAt = Date.now();
+  await updateOptions(options => ({ ...options, uaLookupAt }));
+  const deadline = uaLookupAt + 10000;
+  do {
+    const snapshot = await readCatalog(catalogId);
+    if (snapshot?.id === catalogId && snapshot.uaLookupAt === uaLookupAt) return snapshot.userAgents;
+    await catalogDelay(200);
+  } while (Date.now() < deadline);
+  throw new Error('读取超时，请重新打开插件页面再试。');
+}
+
 async function requestCatalog(confirmCurrent = false, saving = false) {
   const requestedAt = Date.now();
   const deadline = requestedAt + 8000;

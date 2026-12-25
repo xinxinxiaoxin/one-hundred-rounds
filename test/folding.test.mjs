@@ -19,7 +19,7 @@ test('partial summary messages and incomplete details both trigger local folding
   ];
   t.mock.method(globalThis, 'fetch', async () => Response.json(replies.shift()));
   while (replies.length) {
-    const compact = await summarize({ input }, 'responses', undefined, 'backup/model', AbortSignal.timeout(1000));
+    const compact = await summarize({ body: { input }, protocol: 'responses', model: 'backup/model', signal: AbortSignal.timeout(1000) });
     assert.equal(compact.local, true);
     assert.equal(applySummary(input, compact)[0].content, '0');
   }
@@ -275,7 +275,7 @@ test('a signed Claude compaction beside tools stays local without stranding the 
     { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a', content: 'file contents' }, { type: 'text', text: 'Report back.' }] },
     ...history(99),
   ];
-  const compact = await summarize({ messages }, 'anthropic', undefined, 'backup/model', AbortSignal.timeout(1000));
+  const compact = await summarize({ body: { messages }, protocol: 'anthropic', model: 'backup/model', signal: AbortSignal.timeout(1000) });
   assert.equal(compact.local, true);
   assert.equal(matchesSummary(messages, { cut: 2, prefix: digest(messages.slice(0, 2)), text: 'Old summary' }), false);
   const folded = applySummary(messages, compact);
@@ -297,7 +297,7 @@ test('Responses sends generated images and computer screenshots to the backup mo
     { type: 'computer_call_output', call_id: 'screen', output: { type: 'computer_screenshot', image_url: 'data:image/png;base64,REVG' } },
     ...history(25),
   ];
-  await summarize({ input }, 'responses', undefined, 'backup/model', AbortSignal.timeout(1000));
+  await summarize({ body: { input }, protocol: 'responses', model: 'backup/model', signal: AbortSignal.timeout(1000) });
   assert.doesNotMatch(parts[0].text, /QUJD|base64/);
   assert.deepEqual(parts.slice(1), [
     { type: 'input_image', image_url: 'data:image/webp;base64,QUJD' },

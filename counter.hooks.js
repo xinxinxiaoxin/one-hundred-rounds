@@ -3,8 +3,10 @@ import { MARKER, optionsOf, policyFor, handles, directProviderOf, hookWaitMs, co
 import { createStore, digest } from './lib/state.mjs';
 import { modelContext, summarize, matchesSummary, applySummary, summaryPrefix, localFold } from './lib/compact.mjs';
 import { detectRejection } from './lib/limit.mjs';
-import { contextFold } from './lib/tokens.mjs';
+import { contextFold, countText } from './lib/tokens.mjs';
+import { contextTokens } from './lib/context.js';
 import { modelHandoff } from './lib/handoff.mjs';
+import { requestUA, summaryUA } from './lib/user-agent.mjs';
 
 const store = createStore();
 const groupSummaries = new Map();
@@ -45,7 +47,7 @@ function patchFor(state, history, policy) {
   const compact = state.compact;
   const { body, protocol, replies } = history;
   const remaining = compact ? historyReplies(body, protocol, compact.cut) : replies;
-  const pinnedBatch = policy.localOnly && compact && remaining + 1 >= policy.fallbackAt
+  const pinnedBatch = compact?.local && remaining + 1 >= policy.fallbackAt
     && folded(history, policy).cut === compact.cut;
   return {
     requests: pinnedBatch ? state.requests : Math.max(state.requests, remaining),
@@ -60,8 +62,8 @@ function newSession() {
 
 function matchingState(state, history, policy) {
   if (!Number.isSafeInteger(state?.requests) || state.requests < 0) return newSession();
-  if (state.ready && Boolean(state.ready.local) !== Boolean(policy.localOnly)) delete state.ready;
-  if ((!policy.localOnly || !policy.localContextK) && ['context-usage', 'context-limit'].includes(state.exhausted)) delete state.exhausted;
+  if (state.ready && Boolean(state.ready.local) !== policy.useHandoff) delete state.ready;
+  if (!policy.localContextK && ['context-usage', 'context-limit'].includes(state.exhausted)) delete state.exhausted;
   const compact = state.compact;
   if (compact) {
     const key = compact.prefix + '/' + compact.cut + '/' + (compact.through || 0) + (compact.local ? '/local' : '/summary');
@@ -69,11 +71,12 @@ function matchingState(state, history, policy) {
     if (!history.matches.get(key)) return newSession();
     // Re-evaluate the full client history for a local cut saved under the old 97 rule.
     if (compact.local && !compact.trigger && !compact.handoff) delete state.compact;
-    if (policy.localOnly && state.compact && !compact.handoff) {
+    if (policy.pluginFolding && state.compact && !compact.handoff) {
       const { prefix, cut, ignoreCacheHints, triggeredAt, trigger } = compact;
       state.compact = { prefix, cut, ignoreCacheHints, triggeredAt, trigger, local: true, handoff: true };
     }
-    if (compact.local && compact.text && policy.localOnly && policy.localSummary === 'code') {
+    if (compact.local && state.compact) compact.handoff = true;
+    if (compact.local && compact.text && policy.summaryMethod === 'code') {
       delete compact.text;
       delete compact.model;
     }
@@ -89,30 +92,43 @@ function folded(history, policy) {
   return history.folds.get(policy.fallbackAt);
 }
 
-function contextPlan(history, policy, state, patch, due) {
+function contextPlan(history, policy, state, patch) {
   const forced = state.exhausted === 'context-limit' || state.exhausted === 'context-usage';
-  return contextFold(history, policy, due ? undefined : patch.compact, forced);
+  return contextFold(history, policy, patch.compact, forced);
 }
 
 function compactedState(history, summary, exhausted, policy) {
   const state = newSession();
   // Session-only turns can have no earlier reply to replace. In particular,
   // keep a Responses continuation's previous_response_id in this case.
-  if (history.replies && (summary.cut || policy.localOnly)) {
+  if (history.replies && (summary.cut || summary.local)) {
     const trigger = exhausted === true ? 'provider-limit' : exhausted || summary.trigger || `round-${policy.fallbackAt}`;
     state.compact = { ...summary, triggeredAt: Date.now(), trigger };
-    if (policy.localOnly) state.compact.handoff = true;
+    if (summary.local) state.compact.handoff = true;
   }
   return state;
 }
 
 function handoffModel(policy, current) {
-  if (policy.localSummary === 'code') return '';
-  return policy.localSummary === 'backup' ? policy.localSummaryModel : current;
+  return policy.summaryMethod === 'current' ? current : policy.backupModel;
+}
+
+function summaryTimeout(policy) {
+  return policy.useHandoff ? 24000 : 8000;
+}
+
+async function generateSummary({ body, ctx, previous, plan, policy, model, signal }) {
+  const userAgent = await summaryUA(ctx);
+  signal.throwIfAborted();
+  const { protocol } = ctx;
+  if (!policy.useHandoff) return summarize({ body, protocol, previous, model, signal, fallbackAt: policy.fallbackAt, userAgent });
+  const modelWindow = await contextFor(model, Date.now() + 300, signal);
+  const context = policy.localContextK * 1000 || (policy.summaryMethod === 'current' ? modelWindow : 0);
+  return modelHandoff({ body, protocol, previous, plan, context, modelWindow, model, signal, userAgent });
 }
 
 async function directSummary(history, ctx, state, policy, deadline, plan) {
-  const model = policy.localOnly ? handoffModel(policy, history.body.model) : policy.backupModel;
+  const model = handoffModel(policy, history.body.model);
   const fallback = plan || folded(history, policy);
   if (!model || (!fallback.cut && !fallback.textLimit)) return fallback;
   // Leave time to fold and commit locally, including when the backup never replies.
@@ -120,12 +136,10 @@ async function directSummary(history, ctx, state, policy, deadline, plan) {
   const timeout = remaining - Math.max(30, Math.min(1000, Math.ceil(remaining / 4)));
   const previouslyDenied = state.summaryModel === model && state.error?.startsWith('摘要失败 (403)');
   if (history.replies && !previouslyDenied && timeout > 0) {
-    const timer = AbortSignal.timeout(Math.min(policy.localOnly ? 24000 : 8000, timeout));
+    const timer = AbortSignal.timeout(Math.min(summaryTimeout(policy), timeout));
     const signal = ctx.signal ? AbortSignal.any([ctx.signal, timer]) : timer;
     try {
-      const work = policy.localOnly
-        ? modelHandoff(history.body, ctx.protocol, state.compact, fallback, policy, model, signal)
-        : summarize(history.body, ctx.protocol, state.compact, model, signal, policy.fallbackAt);
+      const work = generateSummary({ body: history.body, ctx, previous: state.compact, plan: fallback, policy, model, signal });
       const result = await withinBudget(work, signal);
       if (result && (result.local || matchesSummary(history.items, result))) return result;
     } catch {
@@ -141,22 +155,32 @@ async function prepareDirect(id, window, history, ctx, mark, options, deadline) 
   let patch = patchFor(state, history, options);
   if (mark.native) {
     if (state.exhausted) patch.session = randomUUID();
-    if (options.backupModel && (state.exhausted || patch.requests >= options.roundLimit)) {
+    if (!options.pluginFolding && options.backupModel && (state.exhausted || patch.requests >= options.roundLimit)) {
       mark.backupModel = options.backupModel;
     }
   } else {
     const due = state.exhausted || patch.requests + 1 >= options.fallbackAt;
-    const plan = contextPlan(history, options, state, patch, due);
-    if (due || plan) {
+    const plan = contextPlan(history, options, state, patch);
+    if (due || (plan && history.replies)) {
       const summary = await directSummary(history, ctx, state, options, deadline, plan);
       state = compactedState(history, summary, state.exhausted, options);
       patch = patchFor(state, history, options);
     }
+    if (!history.replies && plan) patch.compact = plan;
     state.requests = ++patch.requests;
   }
   window.providers[id] = state;
   mark.patches[id] = patch;
   mark.requests = patch.requests;
+}
+
+function fitPreparedHandoff(ready, plan, history, policy) {
+  if (!plan) return ready;
+  const compact = plan.textLimit
+    ? { ...plan, cut: ready.cut, model: ready.model, text: ready.text }
+    : { ...ready, trigger: plan.trigger };
+  const visible = applySummary(history.items, compact);
+  if (contextTokens(history.body, visible, countText) < policy.localContextK * 1000) return compact;
 }
 
 function prepareGroup(window, history, mark, options) {
@@ -177,26 +201,34 @@ function prepareGroup(window, history, mark, options) {
     const reserved = member.reservedRequests ?? (member.requests + (member.pending || 0));
     let requests = Math.max(patch.requests, reserved);
     const due = member.exhausted || requests + 1 >= policy.fallbackAt;
-    const plan = contextPlan(history, policy, member, patch, due);
-    if (due || plan) {
+    const plan = contextPlan(history, policy, member, patch);
+    if (due || (plan && history.replies)) {
       const ready = member.ready;
-      const job = policy.localOnly && groupSummaries.get(mark.key + '/' + id);
-      const pending = job && !job.enrich && !plan && !member.exhausted && job.session === member.upstreamSession
-        && job.fallbackAt === policy.fallbackAt && job.method === policy.localSummary
+      const job = policy.useHandoff && groupSummaries.get(mark.key + '/' + id);
+      const pending = job && !job.enrich && !member.exhausted && job.session === member.upstreamSession
+        && job.fallbackAt === policy.fallbackAt && job.method === policy.summaryMethod
         && job.model === handoffModel(policy, job.model) && matchesSummary(history.items, job.source);
-      const expected = policy.localOnly ? handoffModel(policy, ready?.model) : policy.backupModel;
+      const expected = handoffModel(policy, ready?.model);
       const usable = expected && ready?.model === expected && (ready.fallbackAt ?? 100) === policy.fallbackAt
-        && (!policy.localOnly || (!plan && !member.exhausted && ready.localSummary === policy.localSummary))
+        && (!policy.useHandoff || ready.localSummary === policy.summaryMethod)
         && matchesSummary(history.items, ready);
-      const prepared = member.summaryRequested === policy.fallbackAt;
-      const preparedFold = usable ? ready : pending && job.source;
+      const previous = usable ? ready : member.compact;
+      const candidate = usable ? ready : pending && job.source;
+      const preparedFold = candidate && fitPreparedHandoff(candidate, plan, history, policy);
+      const prepared = preparedFold || (!plan && member.summaryRequested === policy.fallbackAt);
       const summary = preparedFold || plan || folded(history, policy);
       member = compactedState(history, summary, member.exhausted, policy);
       patch = patchFor(member, history, policy);
-      if (pending && !usable && patch.compact) job.rollover = member.upstreamSession;
-      if (policy.localOnly && !prepared && patch.compact && !patch.compact.text) patch.freshFold = true;
+      if (pending && !usable && preparedFold && patch.compact) {
+        job.rollover = member.upstreamSession;
+        job.rolloverPrefix = patch.compact.prefix;
+      }
+      if (policy.useHandoff && policy.summaryMethod !== 'code' && !prepared && patch.compact && !patch.compact.text && history.protocol !== 'chat') {
+        member.pendingHandoff = { previous: previous?.text ? previous : undefined };
+      }
       requests = patch.requests;
     }
+    if (!history.replies && plan) patch.compact = plan;
     if (member !== current) current.proposed = member;
     member.pending = (member.pending || 0) + 1;
     patch.confirmed = patch.requests + 1;
@@ -246,7 +278,11 @@ export async function onRequest(body, ctx) {
       return { ...body, [MARKER]: mark };
     }, legacyKey);
     const request = await withinBudget(work, signal);
-    if (request && ctx.state) ctx.state.dispatched = Date.now();
+    if (request && ctx.state) {
+      const userAgent = !directProvider && requestUA(ctx);
+      if (userAgent) ctx.state.userAgent = userAgent;
+      ctx.state.dispatched = Date.now();
+    }
     return request;
   } catch (error) {
     // The synchronous middleware can still protect the visible history.
@@ -256,13 +292,14 @@ export async function onRequest(body, ctx) {
 
 // Only a confirmed, successful group member may send history to the configured
 // backup. If its reply is late the next turn already has a local fallback.
-function scheduleSummary(mark, state, provider, request, protocol, options, actualModel) {
+function scheduleSummary(mark, state, provider, ctx, options, actualModel) {
+  const { protocol, request } = ctx;
   const key = mark.key + '/' + provider;
   let currentModel = '';
   if (typeof actualModel === 'string' && actualModel) {
     currentModel = actualModel.startsWith(provider + '/') ? actualModel : provider + '/' + actualModel;
   }
-  const model = options.localOnly ? handoffModel(options, currentModel) : options.backupModel;
+  const model = handoffModel(options, currentModel);
   const original = itemsOf(request, protocol);
   const current = groupSummaries.get(key);
   if (current) {
@@ -272,10 +309,10 @@ function scheduleSummary(mark, state, provider, request, protocol, options, actu
     groupSummaries.delete(key);
     current.controller.abort();
   }
-  const enrich = options.localOnly && mark.patches[provider].freshFold;
+  const enrich = options.useHandoff && state.pendingHandoff;
   if (!model || (!enrich && state.requests !== options.fallbackAt - 1) || !historyReplies(request, protocol)) return;
   let source;
-  if (options.localOnly) {
+  if (options.useHandoff) {
     source = enrich ? state.compact : localFold(original, protocol, options.fallbackAt);
     if (!source || (!source.cut && !source.textLimit)) return;
     if (!enrich) state.summaryRequested = options.fallbackAt;
@@ -284,14 +321,14 @@ function scheduleSummary(mark, state, provider, request, protocol, options, actu
     source = summaryPrefix(original, effective, protocol, options.fallbackAt);
   }
   const job = {
-    model, source, enrich, method: options.localSummary, fallbackAt: options.fallbackAt,
+    model, source, enrich, method: options.summaryMethod, fallbackAt: options.fallbackAt,
     session: state.upstreamSession, controller: new AbortController(),
   };
   groupSummaries.set(key, job);
-  const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(options.localOnly ? 24000 : 8000)]);
-  const work = options.localOnly
-    ? modelHandoff(request, protocol, enrich ? undefined : state.compact, source, options, model, signal)
-    : summarize(request, protocol, state.compact, model, signal, options.fallbackAt);
+  const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(summaryTimeout(options))]);
+  const previous = enrich ? enrich.previous : state.compact;
+  delete state.pendingHandoff;
+  const work = generateSummary({ body: request, ctx, previous, plan: source, policy: options, model, signal });
   work.then(summary => {
     if (signal.aborted || groupSummaries.get(key) !== job || !matchesSummary(original, summary)) return;
     return store.update(mark.key, latest => {
@@ -299,12 +336,12 @@ function scheduleSummary(mark, state, provider, request, protocol, options, actu
       if (signal.aborted || groupSummaries.get(key) !== job || !member || !summary.text) return;
       if (enrich || job.rollover) {
         const target = member.proposed || member;
-        if (target.upstreamSession === (job.rollover || job.session) && target.compact?.prefix === source.prefix && !target.compact.text) {
+        if (target.upstreamSession === (job.rollover || job.session) && target.compact?.prefix === (job.rolloverPrefix || source.prefix) && !target.compact.text) {
           target.compact = { ...target.compact, model, text: summary.text };
         }
       }
       if (!enrich && member.upstreamSession === job.session && (!member.proposed || job.rollover)) {
-        member.ready = { ...summary, fallbackAt: options.fallbackAt, localSummary: options.localSummary };
+        member.ready = { ...summary, fallbackAt: options.fallbackAt, localSummary: options.summaryMethod };
       }
     });
   }).catch(error => {
@@ -363,7 +400,7 @@ export async function onResponse(reply, ctx) {
       if (mark.sequence <= (state.lastSequence || 0)) continue;
       state.lastSequence = mark.sequence;
       if (recovery) state.exhausted = recovery.trigger;
-      else if (ctx.protocol !== 'chat') scheduleSummary(mark, state, id, request, ctx.protocol, policyFor(options, id), reply?.usage?.[MARKER]?.model);
+      else if (ctx.protocol !== 'chat') scheduleSummary(mark, state, id, ctx, policyFor(options, id), reply?.usage?.[MARKER]?.model);
     }
   });
 }
