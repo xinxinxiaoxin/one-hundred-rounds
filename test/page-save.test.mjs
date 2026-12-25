@@ -304,6 +304,51 @@ test('local timing is validated and reset independently of native timing', async
   assert.deepEqual(page.options.providers, []);
 });
 
+test('Pirten displays local-only behavior while other providers keep their saved summary method', async () => {
+  const page = await settings('', undefined, { localProviders: ['pirten'], localSummary: 'current' });
+  assert.equal(page.element('#pirten-note').hidden, false);
+  assert.equal(page.element('#local-at-label').textContent, '交接轮次');
+  assert.match(page.element('#pirten-note').textContent, /第 1 次重新计数/);
+  assert.match(page.element('#pirten-note').textContent, /240K.*16K.*24K.*第 95 次/);
+  page.element('#local-at').input(92);
+  page.element('#local-context-k').input(230);
+  assert.match(page.element('#pirten-note').textContent, /230K.*16K.*24K.*第 92 次/);
+  await page.save();
+  assert.equal(page.options.localAt, 92);
+  assert.equal(page.options.localContextK, 230);
+  const reopened = await settings('', undefined, page.options);
+  assert.match(reopened.element('#pirten-note').textContent, /230K.*第 92 次/);
+  reopened.element('#local-context-k').input(8);
+  assert.match(reopened.element('#pirten-note').textContent, /8K.*3.2K.*4K/);
+  reopened.element('#local-context-k').input(0);
+  assert.match(reopened.element('#pirten-note').textContent, /已关闭.*第 92 次/);
+  reopened.element('#reset-local').listeners.click();
+  assert.match(reopened.element('#pirten-note').textContent, /240K.*第 95 次/);
+  assert.equal(page.element('#local-summary').hidden, true);
+  assert.match(page.element('#local-summary-help').textContent, /额外请求为零/);
+  page.chooseLocal('new');
+  assert.equal(page.element('#local-at-label').textContent, '折叠轮次');
+  assert.equal(page.element('#local-summary').hidden, false);
+  assert.equal(page.element('#local-summary').value, 'current');
+  await page.save();
+  assert.deepEqual(page.options.localProviders, ['pirten', 'new']);
+});
+
+test('a visible backup selection needs a model even before adding providers, Pirten alone skips it', async () => {
+  const empty = await settings('', undefined, { providers: [] });
+  await empty.element('#local-summary').change('backup');
+  await empty.save();
+  assert.equal(empty.writes, 0);
+  assert.match(empty.status, /请先选择备用摘要模型/);
+  const only = await settings('disabled/model', undefined, { providers: [], localProviders: ['pirten'], localSummary: 'backup' });
+  assert.deepEqual(only.modelReads, []);
+  assert.equal(only.element('#model-warning').hidden, true);
+  only.chooseLocal('new');
+  await only.save();
+  assert.match(only.status, /已停用/);
+  assert.equal(only.writes, 0);
+});
+
 test('plugin folding defaults to current even with a saved backup and keeps the custom timing', async () => {
   const page = await settings('saved/model', undefined, { providers: [], localProviders: ['existing'], localAt: 92 });
   assert.equal(page.element('#local-summary').value, 'current');

@@ -8,6 +8,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import { contextTokens } from '../lib/context.js';
+import { countText } from '../lib/tokens.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const pluginRoot = process.env.ROUND_GUARD_PLUGIN || root;
@@ -158,12 +160,13 @@ async function waitUntil(check, message) {
   }
 }
 
-async function ask(protocol, model, items, session, stream = false, headers = {}) {
+async function ask(protocol, model, items, session, stream = false, headers = {}, clientMetadata) {
   const body = protocol === 'chat'
     ? { model, messages: items, stream, max_tokens: 1024, prompt_cache_key: session }
     : protocol === 'responses'
     ? { model, input: items, stream, prompt_cache_key: session }
     : { model, messages: items, stream, max_tokens: 1024, metadata: { user_id: JSON.stringify({ device_id: 'fixture', session_id: session }) } };
+  if (clientMetadata) body.client_metadata = clientMetadata;
   const endpoint = { chat: 'chat/completions', responses: 'responses', anthropic: 'messages' }[protocol];
   const agent = { chat: 'antigravity', responses: 'codex', anthropic: 'claude' }[protocol];
   const response = await fetch(`${base}/v1/${endpoint}`, {
@@ -215,12 +218,13 @@ try {
   for (const dir of [config, testHome, env.LOCALAPPDATA, env.APPDATA]) await mkdir(dir, { recursive: true });
   await json(path.join(config, 'settings.json'), { sessionReads: { asked: true, all: false, agents: {} } });
   const groups = [
+    { id: 'pirtengroup', name: 'Pirten group', members: ['pirten/model'], routing: 'order', context: 250000 },
     { id: 'localgroup', name: 'Local group', members: ['localonly/model'], routing: 'order', context: 250000 },
     { id: 'protected', name: 'Protected group', members: ['selected/model'], routing: 'order', context: 200000 },
     { id: 'mixed', name: 'Mixed group', members: ['selected/model', 'untouched/model'], routing: 'rotate', affinity: 'off', context: 200000 },
     { id: 'mixedchat', name: 'Mixed Chat group', members: ['chatselected/model', 'chatuntouched/model'], routing: 'rotate', affinity: 'off', context: 200000 },
   ];
-  const providers = ['selected', 'untouched', 'backup', 'chatselected', 'chatuntouched', 'localonly'].map(id => {
+  const providers = ['selected', 'untouched', 'backup', 'chatselected', 'chatuntouched', 'localonly', 'pirten'].map(id => {
     const prefix = id === 'localonly' ? '/localonly' : id.endsWith('untouched') ? '/untouched' : '';
     const url = `http://127.0.0.1:${upstreamPort}${prefix}/v1`;
     return {
@@ -234,7 +238,7 @@ try {
   // A saved 0.1.7 default must not re-enable early folding after an upgrade.
   const pluginSettings = { plugins: [{ spec: pluginRoot, options: {
     enabled: true, providers: ['selected', 'chatselected'], roundLimit: 95, fallbackAt: 97, backupModel: 'backup/model',
-    localProviders: ['localonly'], localAt: 32,
+    localProviders: ['localonly', 'pirten'], localAt: 32,
     summaryUserAgents: { codex: 'fixture-codex/1.0', claude: 'fixture-claude/1.0', antigravity: 'fixture-antigravity/1.0' },
     gatewayTimeoutMs: Number(process.env.ROUND_GUARD_HOOK_BUDGET || 30000),
   } }] };
@@ -305,6 +309,92 @@ try {
   assert.equal(captures.at(-1).body.prompt_cache_key, foldedWindow.prompt_cache_key);
   assert.equal(captures.length, beforeContext + 3);
   console.log('PASS 主会话 244K 放行，251K 由当前模型生成一次交接摘要，下一轮复用');
+  const pirtenStart = captures.length;
+  const pirtenHistory = [inherited[0], command, { ...command, call_id: 'pending' }, result, ...inherited.slice(1, 61)];
+  const pirtenKey = 'pirten-client-window';
+  const headers = { session_id: pirtenKey, 'x-codex-window-id': pirtenKey + ':0' };
+  const metadata = { thread_id: pirtenKey, 'x-codex-window-id': pirtenKey + ':0' };
+  for (const model of ['pirten/model', 'group/pirtengroup']) {
+    const start = await ask('responses', model, pirtenHistory.slice(0, -2), pirtenKey, true, headers, metadata);
+    assert.equal(start.status, 200);
+    assert.equal(captures.at(-1).body.prompt_cache_key, pirtenKey);
+    assert.doesNotMatch(captures.at(-1).body.instructions || '', /Pirten/);
+    const trigger = await ask('responses', model, pirtenHistory, pirtenKey, true, headers, metadata);
+    assert.equal(trigger.status, 200);
+    const sent = captures.at(-1).body;
+    assert.ok(sent.prompt_cache_key && sent.prompt_cache_key !== pirtenKey);
+    assert.equal(sent.input.length, 1);
+    assert.equal(sent.input[0].role, 'user');
+    assert.match(sent.input[0].content, /本地交接摘要.*ERROR src.worker.js:42/s);
+    const outgoing = captures.at(-1).headers;
+    assert.ok(!Object.values(outgoing).some(value => value.includes(pirtenKey)), '旧会话标识仍在出站请求头中');
+    assert.equal(sent.client_metadata.thread_id, sent.prompt_cache_key);
+    assert.equal(sent.client_metadata['x-codex-window-id'], sent.prompt_cache_key + ':0');
+    const delayed = { ...result, call_id: 'pending', output: 'Delayed tool finished' };
+    const tail = [{ role: 'assistant', content: 'Checked' }, { role: 'user', content: 'Follow up' }];
+    assert.equal((await ask('responses', model, [...pirtenHistory, delayed, ...tail], pirtenKey, true, headers, metadata)).status, 200);
+    const resumed = captures.at(-1).body;
+    assert.equal(resumed.prompt_cache_key, sent.prompt_cache_key);
+    assert.ok(resumed.input[0].content.startsWith(sent.input[0].content));
+    assert.match(resumed.input[0].content, /pending.*Delayed tool finished/s);
+    assert.deepEqual(resumed.input.slice(1), tail);
+  }
+  console.log('PASS Pirten 直连和分组均在第 32 次交接，迟到工具结果补回摘要并保留新窗口');
+  const pirtenUnder = largeLog(' x'.repeat(239000));
+  const pirtenLimit = largeLog(' x'.repeat(240000));
+  const underResult = await ask('responses', 'pirten/model', pirtenUnder, 'pirten-large', true);
+  assert.equal(underResult.status, 200);
+  assert.equal(captures.at(-1).body.input[2].output, pirtenUnder[2].output);
+  const pirtenLarge = await ask('responses', 'pirten/model', pirtenLimit, 'pirten-large', true);
+  assert.equal(pirtenLarge.status, 200);
+  const pirtenBody = captures.at(-1).body;
+  assert.doesNotMatch(pirtenBody.instructions || '', /Pirten/);
+  assert.ok(pirtenBody.prompt_cache_key && pirtenBody.prompt_cache_key !== 'pirten-large');
+  assert.equal(pirtenBody.input.length, 1);
+  assert.match(pirtenBody.input[0].content, /本地交接摘要.*omitted/s);
+  const firstSize = contextTokens(pirtenBody, pirtenBody.input, countText);
+  assert.ok(firstSize <= 24000, 'Pirten 首次压缩后的输入 ' + firstSize);
+  const followUp = [...pirtenLimit, { role: 'assistant', content: 'Checked' }, { role: 'user', content: 'Next task' }];
+  assert.equal((await ask('responses', 'pirten/model', followUp, 'pirten-large', true)).status, 200);
+  const pirtenResumed = captures.at(-1).body;
+  assert.equal(pirtenResumed.prompt_cache_key, pirtenBody.prompt_cache_key);
+  assert.deepEqual(pirtenResumed.input.slice(0, -2), pirtenBody.input);
+  assert.doesNotMatch(pirtenResumed.instructions || '', /Pirten/);
+  const another = [...followUp, { ...command, call_id: 'batch-2' },
+    { ...result, call_id: 'batch-2', output: ' log'.repeat(40000) }];
+  assert.equal((await ask('responses', 'pirten/model', another, 'pirten-large', true)).status, 200);
+  assert.deepEqual(captures.at(-1).body.input.slice(0, -2), pirtenResumed.input);
+  assert.equal(captures.at(-1).body.input.at(-1).output, another.at(-1).output);
+  const foldSizes = [firstSize];
+  let previousKey = pirtenBody.prompt_cache_key;
+  for (const [id, size] of [['batch-3', 190000], ['batch-4', 230000]]) {
+    another.push({ ...command, call_id: id }, { ...result, call_id: id, output: ' log'.repeat(size) });
+    assert.equal((await ask('responses', 'pirten/model', another, 'pirten-large', true)).status, 200);
+    const sent = captures.at(-1).body;
+    assert.ok(sent.prompt_cache_key && sent.prompt_cache_key !== previousKey);
+    assert.equal(sent.input.length, 1);
+    assert.match(sent.input[0].content, /Next task/);
+    assert.ok(sent.input[0].content.includes(id));
+    const tokens = contextTokens(sent, sent.input, countText);
+    assert.ok(tokens <= 24000, 'Pirten 追加折叠后的输入 ' + tokens);
+    foldSizes.push(tokens);
+    previousKey = sent.prompt_cache_key;
+  }
+  assert.equal(captures.length - pirtenStart, 12, 'Pirten 不应发出独立摘要请求');
+  const pirtenAgents = captures.slice(pirtenStart).map(row => row.headers['user-agent']);
+  assert.ok(pirtenAgents[0]?.startsWith('fixture-'));
+  assert.ok(pirtenAgents.every(ua => ua === pirtenAgents[0]));
+  console.log('PASS Pirten 239K 放行，240K、追加 40K 后再加 190K、再加 230K 三次交接后的输入为 ' + foldSizes.join('、') + '，相同 UA，12 次仅发 12 次');
+  const beforeLimit = captures.length;
+  const overLimit = [{ role: 'user', content: 'FIXTURE_LIMIT_ERROR' }];
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const rejected = await ask('responses', 'pirten/model', overLimit, 'pirten-limit');
+    assert.equal(rejected.status, 400);
+    if (attempt) assert.match(JSON.stringify(rejected.body), /请开新会话/);
+  }
+  assert.equal(captures.length - beforeLimit, 1, 'Pirten 明确达到百次上限后应停止转发直连重试');
+  assert.equal((await ask('responses', 'pirten/model', inherited.slice(0, 1), 'pirten-next')).status, 200);
+  console.log('PASS Pirten 明确返回上限后，同一窗口两次直连重试均本地停止，新会话正常');
   const beforeGroup = captures.length;
   await ask('responses', 'group/localgroup', inherited.slice(0, 61), 'model-group');
   for (let attempt = 0; attempt < 80 && captures.length < beforeGroup + 2; attempt++) await delay(25);

@@ -2,6 +2,22 @@
 
 A Magpie plugin for long Codex, Claude Code and Antigravity tasks. By default, it signals the client to compact its conversation from **95 through 99 requests**. If the client keeps sending the old history, the plugin uses a fallback on **request 100** or on the next ordinary request after a confirmed session-limit error. Both main conversations and distinguishable subagent conversations can use it.
 
+## Pirten
+
+Select the provider with ID `pirten` under **Plugin folding**. The plugin also applies this policy to existing selections in Native first. The provider ID check ignores case. The plugin excludes Pirten from backup model choices. The native reminder and fallback numbers, summary model and summary User-Agent settings do not apply to Pirten.
+
+Pirten uses a local handoff on direct and group routes. It runs before the configured **Plugin folding** request (default 95) or when the estimated outgoing input reaches the context threshold, whichever comes first. Pirten caps that threshold at 240K. A lower value applies as entered. Zero disables the size trigger. Pirten recommends starting a handoff at 78–80 rounds or 180K–200K input tokens. [Pirten handoff guidance](https://free.pirten.com/handoff)
+
+When the client provides the task history, the plugin builds a single opening message from local excerpts. It prioritizes recent user corrections, decisions, pending work, diagnostics and the latest tool record. System and developer instructions, user attachments and tool definitions stay available. Earlier questions, assistant replies and completed tool exchanges appear only as historical material in that message. There is no separate model request. The original client window keeps its full history.
+
+This opening is request **1** of a new upstream conversation. Responses requests start without references to a previous response or stored conversation and use a fresh cache key and matching Codex thread and window metadata when present. Chat uses a fresh cache key. Messages uses the session field of a structured user ID. The plugin reuses this opening and counts requests and visible replies only after the saved boundary. For example, if the input reaches 240K after 91 assistant replies, the next two requests count as **1 and 2**. Reaching 95 replies in the original client history does not trigger another handoff. A later threshold replaces the opening with a new one.
+
+At 240K the reference range for the entire opening is **16K–24K tokens**. Smaller windows scale down to 40% and 50% of the threshold. Instructions, tools and attachments can exceed these targets. Excerpts can omit details. The state file stores a history boundary, digest and size budgets, so a restart can rebuild the opening from matching history. Old in-place excerpts are reevaluated on upgrade. The provider controls conversation recognition and counts valid interactions. [Quality criteria](https://free.pirten.com/quality) · [Permitted use](https://free.pirten.com/contribute)
+
+If a parallel tool finishes after its call was folded, the plugin adds the late result to the opening as historical data. Tool screenshots and other binary tool results are marked as omitted. User-supplied attachments stay with the opening.
+
+When a task depends on a server-side continuation, an encrypted or signed checkpoint, or the persistent counter is unavailable, the plugin asks the model to prepare a manual handoff at a visible limit. Direct native compaction requests receive a local error. After an explicit 100-call refusal, retries for that identified direct window stop locally. Group routes cannot reject individual members after routing. The general folding descriptions below apply to other providers.
+
 ## Setup
 
 Add the repository in Magpie's plugin manager or install it from the command line.
@@ -81,7 +97,7 @@ The plugin builds the index and per-provider model lists under `ui/.round-guard-
 
 ## Validation
 
-Version 0.1.13 adds current-model handoffs to Native first and per-client summary User-Agent settings to both modes. [Validation record](VALIDATION.md)
+Version 0.1.18 starts a new Pirten conversation with a single local handoff at either threshold. [Validation record](VALIDATION.md)
 
 ```sh
 npm install

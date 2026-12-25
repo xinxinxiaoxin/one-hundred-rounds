@@ -75,6 +75,71 @@ test('direct and group requests keep the parent and sibling windows isolated on 
   }
 });
 
+test('Pirten keeps a Claude worker handoff when its first tool identifies the branch', async () => {
+  process.env.XDG_CONFIG_HOME = await mkdtemp(join(tmpdir(), 'pirten-fork-'));
+  const hooks = await import('../counter.hooks.js?pirten-fork');
+  const ctx = { protocol: 'anthropic', kind: 'subagent', session: 'fork', options: { localProviders: ['pirten'], localAt: 3 } };
+  const pair = id => [
+    { role: 'assistant', content: [{ type: 'tool_use', name: 'test', id, input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'OK' }] },
+  ];
+  const body = request(ctx.protocol, 'pirten/model', 'fork', 'parent');
+  body.messages.push(...pair('parent1'), ...pair('parent2'), { role: 'user', content: 'Child task A' });
+  const first = await deliver(hooks, body, ctx, 'pirten');
+  assert.equal(first.count, 1);
+  const next = await deliver(hooks, { ...body, messages: [...body.messages, ...pair('child1')] }, ctx, 'pirten');
+  assert.equal(next.count, 2);
+  assert.equal(sessionOf(next.attempt, ctx.protocol), sessionOf(first.attempt, ctx.protocol));
+  assert.deepEqual(next.attempt.messages, [...first.attempt.messages, ...pair('child1')]);
+});
+
+async function seedPirtenWindow(body, ctx, pirten) {
+  process.env.XDG_CONFIG_HOME = await mkdtemp(join(tmpdir(), 'round-guard-pirten-upgrade-'));
+  const data = join(process.env.XDG_CONFIG_HOME, 'magpie', 'round-guard');
+  await mkdir(data, { recursive: true });
+  const windows = { [digest(windowIdentity(body, ctx))]: { providers: { pirten } } };
+  const file = join(data, 'state.json');
+  await writeFile(file, JSON.stringify({ windows }));
+  return file;
+}
+
+test('Pirten honors the 0.1.13 count and opens a new conversation at the configured threshold', async () => {
+  const ctx = { protocol: 'responses', session: 'upgrade', options: { localProviders: ['pirten'], localAt: 92 } };
+  const body = request(ctx.protocol, 'pirten/model', 'original', 'parent');
+  const pirten = { requests: 91, upstreamSession: 'existing-key', compact: { local: true, text: 'legacy summary', cut: 1 } };
+  await seedPirtenWindow(body, ctx, pirten);
+  const hooks = await import('../counter.hooks.js?upgrade-pirten');
+  const { attempt, count } = await deliver(hooks, body, ctx, 'pirten');
+  assert.equal(count, 1);
+  assert.notEqual(attempt.prompt_cache_key, 'existing-key');
+  assert.match(attempt.input[0].content, /本地交接摘要.*Task/s);
+  assert.doesNotMatch(attempt.input[0].content, /legacy summary/);
+});
+
+test('Pirten replaces a legacy excerpt once and restores the same handoff after restart', async () => {
+  const ctx = { protocol: 'responses', session: 'upgrade-016', options: { localProviders: ['pirten'], gatewayTimeoutMs: 30000 } };
+  const body = request(ctx.protocol, 'pirten/model', 'existing', 'parent');
+  body.input.push({ type: 'function_call', name: 'read', call_id: 'a', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'a', output: ' x'.repeat(240000) });
+  const excerpt = localFold(body.input, ctx.protocol, 95, { cut: 0, through: 3, toolsOnly: true,
+    textLimit: 192000, excerpts: [[[95990, 384010]]] });
+  const pirten = { requests: 60, localAt: 95, threshold: 240000, excerpt };
+  const file = await seedPirtenWindow(body, ctx, pirten);
+  const hooks = await import('../counter.hooks.js?upgrade-pirten-016');
+  const { attempt, count } = await deliver(hooks, body, ctx, 'pirten');
+  assert.equal(count, 1);
+  assert.notEqual(attempt.prompt_cache_key, body.prompt_cache_key);
+  assert.equal(attempt.input.length, 1);
+  assert.match(attempt.input[0].content, /omitted/);
+  assert.doesNotMatch(await readFile(file, 'utf8'), /本地交接摘要|Task/);
+  const restarted = await import('../counter.hooks.js?restart-pirten');
+  body.input.push({ role: 'assistant', content: 'Done' }, { role: 'user', content: 'Verify' });
+  const next = await deliver(restarted, body, ctx, 'pirten');
+  assert.equal(next.count, 2);
+  assert.equal(next.attempt.prompt_cache_key, attempt.prompt_cache_key);
+  assert.deepEqual(next.attempt.input, [...attempt.input, ...body.input.slice(-2)]);
+});
+
 test('0.1.7 group reservations survive an upgrade with only incremental history', async t => {
   t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [] }));
   process.env.XDG_CONFIG_HOME = await mkdtemp(join(tmpdir(), 'round-guard-upgrade-group-'));

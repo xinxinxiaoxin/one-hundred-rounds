@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { MARKER, optionsOf, policyFor, handles, directProviderOf, hookWaitMs, compacting, historyReplies, windowIdentity, itemsOf, markerFrom } from './lib/policy.js';
+import { MARKER, optionsOf, policyFor, handles, directProviderOf, selectedProvider, hookWaitMs, compacting, historyReplies, windowIdentity, identifiedWindow, itemsOf, markerFrom, isPirten } from './lib/policy.js';
+import { hasInitialTask, pirtenBudget, pirtenItems, pirtenText, pirtenThreshold } from './lib/pirten.js';
 import { createStore, digest } from './lib/state.mjs';
-import { modelContext, summarize, matchesSummary, applySummary, summaryPrefix, localFold } from './lib/compact.mjs';
+import { modelContext, summarize, matchesSummary, matchesPrefix, protectedCompaction, applySummary, summaryPrefix, localFold } from './lib/compact.mjs';
 import { detectRejection } from './lib/limit.mjs';
 import { contextFold, countText } from './lib/tokens.mjs';
 import { contextTokens } from './lib/context.js';
@@ -150,7 +151,85 @@ async function directSummary(history, ctx, state, policy, deadline, plan) {
   return fallback;
 }
 
+// Persist only the cut and size limits. A restart rebuilds the same opening
+// from the matching client history without saving the task text on disk.
+const pirtenOpenings = new Map();
+function pirtenOpening(state, items) {
+  const { handoff, upstreamSession } = state;
+  let text = pirtenOpenings.get(upstreamSession);
+  if (!text) {
+    text = pirtenText(items.slice(0, handoff.cut), handoff, countText);
+    if (pirtenOpenings.size >= 64) pirtenOpenings.delete(pirtenOpenings.keys().next().value);
+    pirtenOpenings.set(upstreamSession, text);
+  }
+  return { cut: handoff.cut, text };
+}
+
+function preparePirten(id, window, history, mark, options) {
+  const { body, protocol, items, replies } = history;
+  const threshold = pirtenThreshold(options);
+  const current = window.providers[id] ||= { requests: 0 };
+  let state = current.proposed || current;
+  if (mark.native) {
+    mark.patches[id] = { requests: state.requests, session: state.upstreamSession };
+    return;
+  }
+  const reference = protocol === 'responses' && (body.previous_response_id || body.conversation);
+  const delta = reference && (!replies || !hasInitialTask(items));
+  if (state.handoff && !delta && !matchesPrefix(items, state.handoff)) state = { requests: 0 };
+  let opening = state.handoff && !delta ? pirtenOpening(state, items) : undefined;
+  const start = opening?.cut || 0;
+  const remaining = start ? historyReplies(body, protocol, start) : replies;
+  const reserved = state.reservedRequests ?? ((state.requests || 0) + (state.pending || 0));
+  const next = Math.max(reserved, remaining) + 1;
+  const visible = opening ? pirtenItems(items, protocol, opening) : items;
+  const usage = state.exhausted === 'context-usage' && state.threshold === threshold;
+  const full = threshold && (usage || state.exhausted === 'context-limit' || contextTokens(body, visible, countText) >= threshold);
+  const due = next >= options.localAt || full;
+  const reset = due && !delta && items.length > start && hasInitialTask(items)
+    && !items.some(item => protectedCompaction(item) || item.type === 'item_reference');
+  const patch = {};
+  if (reset) {
+    const trigger = state.exhausted || (full ? 'context-' + threshold / 1000 + 'k' : 'round-' + options.localAt);
+    state = newSession();
+    state.handoff = localFold(items, protocol, options.localAt, {
+      cut: items.length, trigger, triggeredAt: Date.now(), ...pirtenBudget(history, threshold, countText),
+    });
+    opening = pirtenOpening(state, items);
+  } else if (due) {
+    // Hidden or signed context must stay with the client that can resolve it.
+    patch.manual = true;
+  }
+  patch.requests = reset ? 1 : next;
+  patch.session = state.upstreamSession;
+  if (opening) patch.opening = opening;
+  if (delta && state.handoff) patch.continuation = true;
+  state.threshold = threshold;
+  delete state.exhausted;
+  delete state.excerpt;
+  delete state.compact;
+  mark.patches[id] = patch;
+  if (mark.directProvider) {
+    window.providers[id] = state;
+    mark.requests = state.requests = patch.requests;
+  } else {
+    if (state !== current) current.proposed = state;
+    patch.confirmed = reset ? 1 : Math.max(state.requests || 0, remaining) + 1;
+    state.reservedRequests = patch.requests;
+    state.pending = (state.pending || 0) + 1;
+  }
+}
+
 async function prepareDirect(id, window, history, ctx, mark, options, deadline) {
+  if (isPirten(id)) {
+    // A repeated opening message alone cannot identify a session. Only
+    // stop retries on an identified window after an actual refusal.
+    if (!mark.native && window.providers[id]?.exhausted === 'provider-limit' && identifiedWindow(history.body, ctx)) {
+      mark.pirtenLimit = true;
+      return;
+    }
+    return preparePirten(id, window, history, mark, options);
+  }
   let state = matchingState(window.providers[id], history, options);
   let patch = patchFor(state, history, options);
   if (mark.native) {
@@ -187,6 +266,10 @@ function prepareGroup(window, history, mark, options) {
   window.requests = Number.isSafeInteger(window.requests) ? window.requests + 1 : 1;
   mark.sequence = window.requests;
   for (const id of options.providers) {
+    if (isPirten(id)) {
+      preparePirten(id, window, history, mark, options);
+      continue;
+    }
     const policy = policyFor(options, id);
     const current = window.providers[id] ||= newSession();
     let member = matchingState(current.proposed || current, history, policy);
@@ -243,8 +326,11 @@ export async function onRequest(body, ctx) {
   if (!handles(body, ctx, options)) return;
   const directProvider = directProviderOf(body.model, options.providers);
   const key = digest(windowIdentity(body, ctx));
-  const legacyKey = ctx.protocol === 'responses' && body.client_metadata?.['x-codex-window-id']
-    ? () => digest(windowIdentity(body, ctx, true)) : undefined;
+  // A Claude assignment gets a distinct tool ID only after the first reply.
+  // Adopt its pre-tool window once, then keep siblings on separate keys.
+  const codexWindow = ctx.protocol === 'responses' && body.client_metadata?.['x-codex-window-id'];
+  const claudeChild = ctx.protocol === 'anthropic' && ctx.kind === 'subagent';
+  const legacyKey = codexWindow || claudeChild ? () => digest(windowIdentity(body, ctx, true)) : undefined;
   const budget = hookWaitMs(ctx.options);
   const deadline = Date.now() + budget;
   const timer = AbortSignal.timeout(budget);
@@ -355,7 +441,8 @@ function contextUsage(usage, provider, options, protocol) {
   if (!usage || !options.localContextK || !options.localProviders.includes(provider)) return;
   let tokens = Number(usage.input_tokens ?? usage.prompt_tokens ?? 0) + Number(usage.output_tokens ?? usage.completion_tokens ?? 0);
   if (protocol === 'anthropic') tokens += Number(usage.cache_creation_input_tokens || 0) + Number(usage.cache_read_input_tokens || 0);
-  if (Math.max(tokens, Number(usage.total_tokens || 0)) >= options.localContextK * 1000) {
+  const threshold = isPirten(provider) ? pirtenThreshold(options) : options.localContextK * 1000;
+  if (Math.max(tokens, Number(usage.total_tokens || 0)) >= threshold) {
     return { provider, trigger: 'context-usage' };
   }
 }
@@ -374,14 +461,19 @@ export async function onResponse(reply, ctx) {
   const rejection = failed ? detectRejection(reply, ctx, mark) : highUsage;
   await store.update(mark.key, async window => {
     const recovery = await rejection;
-    const provider = failed ? recovery?.provider : reported;
-    if (!options.providers.includes(provider) || !Object.hasOwn(mark.patches, provider)) return;
+    const provider = selectedProvider(failed ? recovery?.provider : reported, options.providers);
+    if (!provider || !Object.hasOwn(mark.patches, provider)) return;
     for (const [id, patch] of Object.entries(mark.patches)) {
       const current = window.providers[id];
       const state = current?.upstreamSession === patch.session ? current : current?.proposed;
-      if (state?.upstreamSession !== patch.session) continue;
+      if (!state || state.upstreamSession !== patch.session) continue;
       if (mark.native || mark.directProvider) {
-        if (id === provider && recovery && state.requests <= patch.requests) state.exhausted = recovery.trigger;
+        if (id !== provider || !recovery) continue;
+        // A hard refusal applies even when another request in this session
+        // started later. Usage reports must not clear that refusal.
+        if (isPirten(id) && state.exhausted === 'provider-limit') continue;
+        const hardLimit = isPirten(id) && recovery.trigger === 'provider-limit';
+        if (hardLimit || state.requests <= patch.requests) state.exhausted = recovery.trigger;
         continue;
       }
       if (!state.pending) continue;
@@ -400,7 +492,7 @@ export async function onResponse(reply, ctx) {
       if (mark.sequence <= (state.lastSequence || 0)) continue;
       state.lastSequence = mark.sequence;
       if (recovery) state.exhausted = recovery.trigger;
-      else if (ctx.protocol !== 'chat') scheduleSummary(mark, state, id, ctx, policyFor(options, id), reply?.usage?.[MARKER]?.model);
+      else if (ctx.protocol !== 'chat' && !isPirten(id)) scheduleSummary(mark, state, id, ctx, policyFor(options, id), reply?.usage?.[MARKER]?.model);
     }
   });
 }

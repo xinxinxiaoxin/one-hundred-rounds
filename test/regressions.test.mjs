@@ -10,7 +10,7 @@ import { modelContext, summaryPrefix, matchesSummary } from '../lib/compact.mjs'
 import { detectRejection } from '../lib/limit.mjs';
 import { recentClientAgents, summaryUA } from '../lib/user-agent.mjs';
 import { contextTokens } from '../lib/context.js';
-import { contextFold } from '../lib/tokens.mjs';
+import { contextFold, countText } from '../lib/tokens.mjs';
 import { countTokens } from 'gpt-tokenizer/encoding/o200k_base';
 
 process.env.XDG_CONFIG_HOME = await mkdtemp(join(tmpdir(), 'one-hundred-regressions-'));
@@ -114,6 +114,408 @@ test('code-only routes skip native reminders and backup work, including retries 
     }
   }
   assert.equal(summaryCalls.length, before);
+});
+
+test('Pirten hands off real tasks once, starts a fresh conversation and stops explicit limit retries', async () => {
+  const before = summaryCalls.length;
+  const rules = { role: 'developer', content: 'Keep the project rules' };
+  const image = { type: 'input_image', image_url: 'data:image/png;base64,example' };
+  const input = [rules, { role: 'user', content: [{ type: 'input_text', text: 'Run the build' }, image] }];
+  for (let round = 0; round < 91; round++) {
+    if (round === 45) input.push({ role: 'user', content: 'Check the failing test too' });
+    input.push({ role: 'assistant', phase: 'commentary', content: 'Checking ' + round });
+    for (const id of ['a', 'b']) input.push({ type: 'function_call', name: 'check', call_id: id + round, arguments: '{}' });
+    for (const id of ['a', 'b']) input.push({ type: 'function_call_output', call_id: id + round, output: 'OK' });
+  }
+  input[5].output = 'build '.repeat(8000) + 'ERROR src/app.js:19 failed' + 'end '.repeat(10000);
+  input.at(-1).output = 'token=private-example';
+  const ctx = { ...context('pirten-direct'), options: { localProviders: ['pirten'], localAt: 92, localSummary: 'current' } };
+  const body = { model: 'pirten/model', input, instructions: 'Project rules', prompt_cache_key: 'original',
+    client_metadata: { thread_id: 'original', 'x-codex-window-id': 'original:3',
+      'x-codex-turn-metadata': JSON.stringify({ thread_id: 'original', window_id: 'original:3', request_kind: 'turn' }) },
+    previous_response_id: 'resp_original', tools: [{ type: 'function', name: 'check' }] };
+  const marked = await hooks.onRequest(body, ctx);
+  const { request } = route(marked, ctx, 'pirten');
+  const key = request.prompt_cache_key;
+  assert.ok(key && key !== body.prompt_cache_key);
+  assert.equal(request.previous_response_id, undefined);
+  assert.equal(request.client_metadata.thread_id, key);
+  assert.equal(request.client_metadata['x-codex-window-id'], key + ':0');
+  assert.deepEqual(JSON.parse(request.client_metadata['x-codex-turn-metadata']), { thread_id: key, window_id: key + ':0', request_kind: 'turn' });
+  assert.equal(request.instructions, body.instructions);
+  assert.deepEqual(request.tools, body.tools);
+  assert.equal(request.input.length, 2);
+  assert.deepEqual(request.input[0], rules);
+  assert.equal(request.input[1].role, 'user');
+  assert.deepEqual(request.input[1].content[1], image);
+  const opening = request.input[1].content[0].text;
+  assert.match(opening, /本地交接摘要.*Run the build.*Check the failing test too.*ERROR src.app.js:19 failed/s);
+  assert.doesNotMatch(opening, /private-example/);
+  assert.equal(historyReplies(request, 'responses'), 0);
+  assert.equal(marked[MARKER].requests, 1);
+  assert.match(route(body, ctx, 'pirten').request.instructions, /HANDOFF.md/);
+  await hooks.onResponse({ error: { message: 'This session has reached the limit of 100 requests.' } },
+    { ...ctx, request: marked, success: false });
+  for (let i = 0; i < 2; i++) {
+    const retry = await hooks.onRequest(body, ctx);
+    assert.match(route(retry, ctx, 'pirten').rejected.message, /100 次调用上限/);
+  }
+  const fresh = { model: 'pirten/model', input: 'Continue from the handoff', prompt_cache_key: 'next' };
+  const next = { ...ctx, session: 'next' };
+  assert.deepEqual(route(await hooks.onRequest(fresh, next), next, 'pirten').request, fresh);
+  const native = route({ ...fresh, input: [{ role: 'user', content: CODEX_COMPACT }] }, ctx, 'pirten');
+  assert.equal(native.rejected.status, 400);
+  assert.equal(summaryCalls.length, before);
+});
+
+test('Pirten starts at 1 before request 95 and stays on the same opening until the next threshold', async () => {
+  const before = summaryCalls.length;
+  const ctx = { ...context('pirten-rounds'), options: { localProviders: ['pirten'], localContextK: 240 } };
+  const input = [{ role: 'user', content: 'Run checks' }];
+  const body = { model: 'pirten/model', input, prompt_cache_key: 'same-task',
+    client_metadata: { thread_id: 'task', 'x-codex-window-id': 'task:0' }, tools: [{ type: 'function', name: 'check' }] };
+  let key = body.prompt_cache_key;
+  let opening;
+  for (let request = 1; request <= 190; request++) {
+    if (request === 40) input.push({ role: 'user', content: 'Include the database checks' });
+    if ([80, 92, 94, 95, 96, 99, 188, 189, 190].includes(request)) {
+      const marked = await hooks.onRequest(body, ctx);
+      const sent = route(marked, ctx, 'pirten').request;
+      const count = (request - 1) % 94 + 1;
+      assert.equal(marked[MARKER].requests, count);
+      assert.deepEqual(sent.tools, body.tools);
+      assert.equal(historyReplies(sent, 'responses'), count - 1);
+      if (count === 1) {
+        assert.notEqual(sent.prompt_cache_key, key);
+        key = sent.prompt_cache_key;
+        assert.equal(sent.input.length, 1);
+        opening = sent.input[0];
+        assert.match(opening.content, /Run checks.*Include the database checks/s);
+      }
+      if (opening) assert.deepEqual(sent.input[0], opening);
+      else assert.deepEqual(sent, body);
+      assert.equal(sent.prompt_cache_key, key);
+    }
+    input.push({ type: 'function_call', name: 'check', arguments: '{}', call_id: 'c' + request },
+      { type: 'function_call_output', call_id: 'c' + request, output: request === 1 ? 'sample '.repeat(6000) : 'done' });
+  }
+  assert.equal(summaryCalls.length, before);
+});
+
+test('Pirten uses the configured round with context off and keeps worker and parent windows independent', async () => {
+  const ctx = { ...context('pirten-at91'), options: { localProviders: ['pirten'], localAt: 91, localContextK: 0 } };
+  const body = { model: 'pirten/model', input: history(90, 'Investigate the build'), prompt_cache_key: 'at91' };
+  const keys = new Set();
+  for (const id of ['parent', 'worker-a', 'worker-b']) {
+    const client_metadata = { thread_id: id, 'x-codex-window-id': id + ':0' };
+    const request = { ...body, client_metadata };
+    const branch = { ...ctx, kind: id === 'parent' ? '' : 'subagent' };
+    const marked = await hooks.onRequest(request, branch);
+    const sent = route(marked, branch, 'pirten').request;
+    assert.equal(marked[MARKER].requests, 1);
+    assert.equal(sent.input.length, 1);
+    keys.add(sent.prompt_cache_key);
+    const next = await hooks.onRequest({ ...request, input: history(91, 'Investigate the build') }, branch);
+    assert.equal(next[MARKER].requests, 2);
+    assert.equal(route(next, branch, 'pirten').request.prompt_cache_key, sent.prompt_cache_key);
+  }
+  assert.equal(keys.size, 3);
+});
+
+test('Pirten budgets mixed 240K history including schemas, decisions and 182 paired tool results', async t => {
+  const ctx = { ...context('pirten-budget'), options: { localProviders: ['pirten'], gatewayTimeoutMs: 30000 } };
+  const input = [{ role: 'user', content: 'Check the failing test' }];
+  const body = { model: 'pirten/model', input, instructions: ' project'.repeat(1500),
+    tools: [{ type: 'function', name: 'check', description: ' schema'.repeat(500) }] };
+  for (let i = 0; i < 91; i++) {
+    if (i === 40) input.push({ role: 'user', content: 'Keep the public API' });
+    const content = i === 12 ? ' detail'.repeat(8000) + ' 决定保留原接口，下一步复测。' + ' detail'.repeat(8000) : 'Step ' + i;
+    input.push({ role: 'assistant', phase: 'commentary', content });
+    for (const prefix of ['a', 'b']) input.push({ type: 'function_call', name: 'check', call_id: prefix + i, arguments: JSON.stringify({ step: i }) });
+    for (const prefix of ['a', 'b']) {
+      const info = i === 23 && prefix === 'b' ? ' ERROR src/worker.js:42 failed to load fixture ' : ' passed ';
+      input.push({ type: 'function_call_output', call_id: prefix + i, output: ' log'.repeat(595) + info + ' log'.repeat(595) });
+    }
+  }
+  const original = contextTokens(body, input, countText);
+  assert.ok(original >= 240000 && original < 250000, 'input size ' + original);
+  const first = await hooks.onRequest(body, ctx);
+  const sent = route(first, ctx, 'pirten').request;
+  const size = contextTokens(sent, sent.input, countText);
+  t.diagnostic('Pirten 91 轮、182 组工具调用，估算输入 ' + original + ' → ' + size);
+  assert.ok(size <= 24000, 'folded size ' + size);
+  assert.equal(first[MARKER].requests, 1);
+  assert.equal(historyReplies(sent, 'responses'), 0);
+  assert.equal(sent.input.length, 1);
+  assert.equal(sent.instructions, body.instructions);
+  assert.deepEqual(sent.tools, body.tools);
+  const summary = sent.input[0].content;
+  assert.match(summary, /Check the failing test.*Keep the public API/s);
+  assert.match(summary, /决定保留原接口，下一步复测/);
+  assert.match(summary, /ERROR src.worker.js:42 failed to load fixture/);
+  for (let count = 2; count <= 6; count++) {
+    input.push({ role: 'assistant', content: 'Verified step ' + count }, { role: 'user', content: 'Confirm result ' + count });
+    const marked = await hooks.onRequest(body, ctx);
+    const next = route(marked, ctx, 'pirten').request;
+    assert.equal(marked[MARKER].requests, count);
+    assert.equal(next.prompt_cache_key, sent.prompt_cache_key);
+    assert.deepEqual(next.input, [...sent.input, ...input.slice(-2 * (count - 1))]);
+  }
+});
+
+test('Pirten allows a larger first fold to preserve a recent build report and older failure', async t => {
+  const ctx = { ...context('pirten-recent'), options: { localProviders: ['pirten'], gatewayTimeoutMs: 30000 } };
+  const input = [{ role: 'user', content: 'Check the build' },
+    { type: 'function_call', name: 'test', call_id: 'old', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'old', output: ' log'.repeat(112500) + ' ERROR src/task.js:46 failed' + ' log'.repeat(112500) },
+    { role: 'user', content: 'Use the new build report for the next step' },
+    { type: 'function_call', name: 'test', call_id: 'new', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'new', output: ' last'.repeat(8500) + ' stage-31 ' + ' result'.repeat(8500) }];
+  const body = { model: 'pirten/model', input, prompt_cache_key: 'recent' };
+  const sent = route(await hooks.onRequest(body, ctx), ctx, 'pirten').request;
+  const size = contextTokens(sent, sent.input, countText);
+  t.diagnostic('Pirten 保留最新构建报告，估算输入 ' + contextTokens(body, input, countText) + ' → ' + size);
+  assert.ok(size > 16000 && size <= 24000, 'folded size ' + size);
+  assert.equal(sent.input.length, 1);
+  assert.ok(sent.input[0].content.includes(input.at(-1).output));
+  assert.match(sent.input[0].content, /ERROR src.task.js:46 failed/);
+  assert.notEqual(sent.prompt_cache_key, body.prompt_cache_key);
+});
+
+test('Pirten preserves a prompt larger than its first fold target and retains useful diagnostics', async () => {
+  const ctx = { ...context('pirten-fixed'), options: { localProviders: ['pirten'], gatewayTimeoutMs: 30000 } };
+  const input = [{ role: 'user', content: ' important'.repeat(20000) },
+    { type: 'function_call', name: 'inspect', call_id: 'a', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'a', output: ' log'.repeat(111000) + ' ERROR build.js:23 failed' + ' end'.repeat(111000) }];
+  const body = { model: 'pirten/model', input };
+  const sent = route(await hooks.onRequest(body, ctx), ctx, 'pirten').request;
+  assert.equal(sent.input.length, 1);
+  assert.ok(sent.input[0].content.includes(input[0].content.trim()));
+  assert.match(sent.input[0].content, /ERROR build.js:23 failed/);
+  assert.ok(contextTokens(sent, sent.input, countText) < 24000);
+});
+
+test('Pirten keeps the two latest real corrections in one opening even with long prompts and worker updates', async () => {
+  const ctx = { ...context('pirten-steering'), options: { localProviders: ['pirten'], localContextK: 8 } };
+  const corrections = ['Keep the public API and add a regression test.', 'Use the local fixture only.'];
+  const input = [
+    { role: 'user', content: 'Fix the report.' + ' detail'.repeat(12000) },
+    { role: 'assistant', content: 'Investigating.' },
+    { role: 'user', content: [
+      { type: 'input_text', text: '<environment_context>cwd</environment_context>' },
+      { type: 'input_text', text: corrections[0] },
+    ] },
+    { role: 'assistant', content: 'Ready to test.' },
+    { role: 'user', content: corrections[1] },
+    { role: 'user', content: '<subagent_notification>Worker finished.</subagent_notification>' },
+    { type: 'function_call', name: 'test', call_id: 'last', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'last', output: 'Passed.' },
+  ];
+  const body = { model: 'pirten/model', input, conversation: 'previous' };
+  const sent = route(await hooks.onRequest(body, ctx), ctx, 'pirten').request;
+  assert.equal(sent.conversation, undefined);
+  assert.equal(sent.input.length, 1);
+  assert.equal(sent.input[0].role, 'user');
+  assert.ok(sent.input[0].content.includes(corrections.join('\n')));
+  assert.match(sent.input[0].content, /Fix the report.*Worker finished.*Passed/s);
+  assert.ok(contextTokens(sent, sent.input, countTokens) <= 4000);
+});
+
+test('Pirten group skips background summaries and hands off only on the selected route', async () => {
+  const before = summaryCalls.length;
+  const ctx = { ...context('pirten-group'), options: { ...options, localProviders: ['pirten'], localAt: 8, localSummary: 'backup' } };
+  let key;
+  for (const n of [6, 7, 8]) {
+    const body = { model: 'group/rotation', input: history(n) };
+    const marked = await hooks.onRequest(body, ctx);
+    const { request, state } = route(marked, ctx, 'pirten');
+    if (n === 6) assert.deepEqual(request, body);
+    if (n === 7) {
+      key = request.prompt_cache_key;
+      assert.ok(key);
+      assert.equal(request.input.length, 1);
+    }
+    if (n === 8) {
+      assert.equal(request.prompt_cache_key, key);
+      assert.equal(historyReplies(request, 'responses'), 1);
+    }
+    assert.deepEqual(route(marked, ctx, 'unselected').request, body);
+    const reply = { usage: { total_tokens: 100 } };
+    middleware.onResponse(reply, { ...state, status: 200 });
+    await hooks.onResponse(reply, { ...ctx, request: marked, success: true });
+  }
+  assert.equal(summaryCalls.length, before);
+});
+
+test('Pirten reuses a context excerpt on append and re-evaluates a changed prefix', async () => {
+  const before = summaryCalls.length;
+  const ctx = { ...context('pirten-context'), options: { providers: ['Pirten'], localContextK: 8, gatewayTimeoutMs: 30000 } };
+  const input = [{ role: 'user', content: 'Inspect the log' },
+    { type: 'function_call', name: 'read', call_id: 'first', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'first', output: ' output'.repeat(12000) },
+    ...history(10), { type: 'function_call', name: 'read', call_id: 'last', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'last', output: ' final'.repeat(800) }];
+  const body = { model: 'Pirten/model', input };
+  const send = async () => route(await hooks.onRequest(body, ctx), ctx, 'Pirten').request;
+  const first = await send();
+  assert.ok(contextTokens(first, first.input, countTokens) < 8000);
+  assert.equal(first.instructions, undefined);
+  assert.ok(first.input[0].content.includes(input.at(-1).output));
+  assert.ok(first.prompt_cache_key);
+  assert.match(first.input[0].content, /omitted/);
+  input.push({ role: 'user', content: 'Continue' });
+  const next = await send();
+  assert.deepEqual(next.input, [...first.input, input.at(-1)]);
+  assert.equal(next.instructions, undefined);
+  ctx.options.localContextK = 20;
+  assert.deepEqual(await send(), next);
+  ctx.options.localContextK = 8;
+  input[2].output = 'new result';
+  assert.deepEqual(await send(), body);
+  assert.equal(summaryCalls.length, before);
+});
+
+test('Pirten replaces a previous opening on each new overflow and reuses it for ordinary requests', async () => {
+  const ctx = { ...context('pirten-repeated'), options: { localProviders: ['pirten'], localContextK: 8 } };
+  const input = [{ role: 'user', content: 'Inspect the first and second runs' }];
+  const body = { model: 'pirten/model', prompt_cache_key: 'same-task', input };
+  let key = body.prompt_cache_key;
+  for (const id of ['one', 'two', 'three']) {
+    input.push({ type: 'function_call', name: 'test', call_id: id, arguments: '{}' },
+      { type: 'function_call_output', call_id: id, output: ' result'.repeat(12000) + ' ' + id });
+    const marked = await hooks.onRequest(body, ctx);
+    const sent = route(marked, ctx, 'pirten').request;
+    assert.equal(marked[MARKER].requests, 1);
+    assert.notEqual(sent.prompt_cache_key, key);
+    key = sent.prompt_cache_key;
+    assert.equal(sent.input.length, 1);
+    assert.match(sent.input[0].content, /Inspect the first and second runs/);
+    assert.ok(sent.input[0].content.includes(id));
+    assert.ok(contextTokens(sent, sent.input, countTokens) <= 4000);
+    input.push({ role: 'user', content: 'Please proceed' });
+    const next = await hooks.onRequest(body, ctx);
+    const kept = route(next, ctx, 'pirten').request;
+    assert.equal(next[MARKER].requests, 2);
+    assert.equal(kept.prompt_cache_key, key);
+    assert.deepEqual(kept.input, [...sent.input, input.at(-1)]);
+  }
+});
+
+test('Pirten retains the new window when a parallel result arrives after either handoff trigger', async () => {
+  for (const trigger of ['round', 'context']) {
+    const ctx = { ...context('late-' + trigger), options: { localProviders: ['pirten'], localAt: 3, localContextK: 8 } };
+    const input = [
+      ...history(trigger === 'round' ? 1 : 0),
+      { type: 'function_call', name: 'test', arguments: '{}', call_id: 'pending' },
+      { type: 'function_call', name: 'build', arguments: '{}', call_id: 'fast' },
+      { type: 'function_call_output', call_id: 'fast', output: trigger === 'round' ? 'built' : ' log'.repeat(9000) },
+    ];
+    const body = { model: 'Pirten/model', input };
+    const first = await hooks.onRequest(body, ctx);
+    const sent = route(first, ctx, 'Pirten').request;
+    assert.equal(first[MARKER].requests, 1);
+    assert.equal(sent.input.length, 1);
+    assert.ok(sent.prompt_cache_key);
+    input.push({ type: 'function_call_output', call_id: 'pending', output: 'Delayed result OK' });
+    const second = await hooks.onRequest(body, ctx);
+    const resumed = route(second, ctx, 'Pirten').request;
+    assert.equal(second[MARKER].requests, 2);
+    assert.equal(resumed.prompt_cache_key, sent.prompt_cache_key);
+    assert.equal(resumed.input.length, 1);
+    assert.match(resumed.input[0].content, /pending.*Delayed result OK/s);
+  }
+});
+
+test('Pirten preserves tool-only deltas and encrypted history when a task cannot be reconstructed', async () => {
+  const worker = [{ type: 'function_call', call_id: 'a', name: 'test', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'a', output: ' log'.repeat(9000) }];
+  const cases = [
+    { previous_response_id: 'resp_last', input: worker },
+    { conversation: { id: 'conv_last' }, input: worker },
+    { input: [{ type: 'compaction', encrypted_content: 'opaque' }, ...history(2, 'Continue')] },
+    { messages: [{ role: 'assistant', content: [{ type: 'compaction', signature: 'signed', content: 'task' }] }, ...history(2)] },
+  ];
+  for (const [index, data] of cases.entries()) {
+    const protocol = data.messages ? 'anthropic' : 'responses';
+    const ctx = { ...context('pirten-incomplete-' + index), protocol, options: { localProviders: ['pirten'], localAt: 3, localContextK: 8 } };
+    const body = { model: 'pirten/model', ...data };
+    const sent = route(await hooks.onRequest(body, ctx), ctx, 'pirten').request;
+    const { system, instructions, ...rest } = sent;
+    assert.match(system || instructions, /HANDOFF.md/);
+    assert.deepEqual(rest, body);
+  }
+});
+
+test('Pirten keeps concurrent hard refusals on identified windows, including nested Codex and Claude IDs', async () => {
+  const error = { error: { message: 'This session has reached the limit of 100 requests.' } };
+  for (const protocol of ['responses', 'anthropic']) {
+    const ctx = { protocol, options: { localProviders: ['pirten'] } };
+    const body = protocol === 'responses'
+      ? { model: 'pirten/model', input: 'Inspect build', client_metadata: {
+        'x-codex-turn-metadata': JSON.stringify({ thread_id: 'nested', window_id: 'nested:0' }),
+      } }
+      : { model: 'pirten/model', messages: history(1), metadata: { user_id: JSON.stringify({ session_id: 'claude-id' }) } };
+    const first = await hooks.onRequest(body, ctx);
+    const second = await hooks.onRequest(body, ctx);
+    await hooks.onResponse(error, { ...ctx, request: first, success: false });
+    await hooks.onResponse({ usage: { input_tokens: 245000 } }, { ...ctx, request: second, success: true });
+    const retry = await hooks.onRequest(body, ctx);
+    assert.match(route(retry, ctx, 'pirten').rejected.message, /100 次调用上限/);
+  }
+});
+
+test('Pirten marks a screenshot-only tool result as omitted in a text handoff', async () => {
+  const ctx = { ...context('pirten-visual'), options: { localProviders: ['pirten'], localAt: 3 } };
+  const input = [...history(1), { type: 'computer_call', call_id: 'capture', action: { type: 'screenshot' } },
+    { type: 'computer_call_output', call_id: 'capture', output: { type: 'computer_screenshot', image_url: 'data:image/png;base64,pixels' } }];
+  const delivered = route(await hooks.onRequest({ model: 'pirten/model', input }, ctx), ctx, 'pirten').request;
+  assert.equal(delivered.input.length, 1);
+  assert.match(delivered.input[0].content, /capture.*computer_screenshot 已省略/s);
+  assert.doesNotMatch(delivered.input[0].content, /pixels/);
+});
+
+test('Pirten uses reported usage for incremental requests and keeps the client response reference', async () => {
+  const ctx = { ...context('pirten-delta'), options: { localProviders: ['pirten'], localContextK: 245 } };
+  const body = { model: 'pirten/model', input: 'Check the build', client_metadata: { 'x-codex-window-id': 'delta:0' } };
+  const request = await hooks.onRequest(body, ctx);
+  await hooks.onResponse({ usage: { input_tokens: 239999 } }, { ...ctx, request, success: true });
+  const delta = { ...body, previous_response_id: 'resp_1', input: 'Continue' };
+  const under = await hooks.onRequest(delta, ctx);
+  assert.deepEqual(route(under, ctx, 'pirten').request, delta);
+  await hooks.onResponse({ usage: { input_tokens: 240000 } }, { ...ctx, request: under, success: true });
+  const next = route(await hooks.onRequest(delta, ctx), ctx, 'pirten').request;
+  assert.match(next.instructions, /Pirten/);
+  assert.equal(next.previous_response_id, delta.previous_response_id);
+  assert.equal(next.input, delta.input);
+  assert.equal(next.prompt_cache_key, undefined);
+});
+
+test('Pirten starts Chat and Claude with one handoff while preserving instructions and client identity', async () => {
+  for (const protocol of ['chat', 'anthropic']) {
+    const ctx = { ...context('pirten-' + protocol), protocol, options: { localProviders: ['pirten'] } };
+    const body = { model: 'pirten/model', messages: history(94) };
+    if (protocol === 'chat') body.messages.unshift({ role: 'system', content: 'Project rules' });
+    else {
+      body.system = [{ type: 'text', text: 'Project rules' }];
+      body.metadata = { user_id: JSON.stringify({ device_id: 'device', session_id: 'original' }) };
+      body.messages.push({ role: 'assistant', content: [{ type: 'tool_use', id: 'a', name: 'check', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a', content: 'done' }] });
+    }
+    const sent = route(await hooks.onRequest(body, ctx), ctx, 'pirten').request;
+    assert.equal(historyReplies(sent, protocol), 0);
+    assert.equal(sent.messages.filter(item => item.role === 'user').length, 1);
+    assert.match(sent.messages.at(-1).content, /本地交接摘要/);
+    if (protocol === 'chat') {
+      assert.deepEqual(sent.messages[0], body.messages[0]);
+      assert.ok(sent.prompt_cache_key);
+    } else {
+      const user = JSON.parse(sent.metadata.user_id);
+      assert.equal(user.device_id, 'device');
+      assert.notEqual(user.session_id, 'original');
+      assert.deepEqual(sent.system, body.system);
+      assert.match(sent.messages[0].content, /done/);
+    }
+  }
 });
 
 test('round 92 requests a single ordinary handoff from the current model and reuses it across retries', async () => {

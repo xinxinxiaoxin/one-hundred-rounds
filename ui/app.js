@@ -126,6 +126,7 @@ function previewTiming() {
   localInput.setAttribute('aria-invalid', String(invalidLocal));
   contextInput.setAttribute('aria-invalid', String(invalidContext));
   $('#local-warning').hidden = !localError.hidden || local <= 100;
+  previewPirten(providerModes(saved));
   resetLocal.disabled = local === defaults.localAt && contextK === defaults.localContextK && localSummary.value === 'current';
 }
 
@@ -181,11 +182,15 @@ function providerPicker(key, prefix) {
   };
 }
 
+function isPirten(id) {
+  return typeof id === 'string' && id.toLowerCase() === 'pirten';
+}
+
 function providerModes(options, changes = providerChanges) {
   const modes = new Map();
   for (const { key } of providerPickers) {
     if (Array.isArray(options[key])) {
-      for (const id of options[key]) modes.set(id, key);
+      for (const id of options[key]) modes.set(id, isPirten(id) ? localPicker.key : key);
     }
   }
   for (const [id, mode] of changes) {
@@ -195,8 +200,23 @@ function providerModes(options, changes = providerChanges) {
   return modes;
 }
 
+function previewPirten(modes) {
+  const note = $('#pirten-note');
+  note.hidden = !localError.hidden || ![...modes.keys()].some(isPirten);
+  if (note.hidden) return;
+  const contextK = Number(contextInput.value);
+  const threshold = Math.min(contextK, 240);
+  const target = Math.min(16, threshold * 4 / 10);
+  const flexible = Math.min(24, threshold / 2);
+  const context = contextK ? '输入达到 ' + threshold + 'K 时交接，折后参考 ' + target + 'K～' + flexible + 'K。' : '已关闭按上下文大小折叠。';
+  const handoff = Number(localInput.value) > 100 ? '交接轮次晚于 100 次上限，可能无法触发。'
+    : '第 ' + localInput.value + ' 次请求前交接。';
+  note.textContent = 'Pirten 自动交接。' + context + handoff + '任一条件满足时，用一条本地摘要接着干。插件从第 1 次重新计数，客户端保留原对话。';
+}
+
 function selectionPreview() {
   const modes = providerModes(saved);
+  previewPirten(modes);
   for (const picker of providerPickers) {
     const names = [];
     for (const row of catalog?.providers || []) {
@@ -236,7 +256,7 @@ function createProviderRows(picker) {
     label.className = 'row';
     const content = document.createElement('div');
     const name = document.createElement('strong');
-    name.textContent = row.name;
+    name.textContent = isPirten(row.id) ? row.name + ' · 仅本地折叠' : row.name;
     content.append(name);
     if (row.name !== row.id) {
       const id = document.createElement('span');
@@ -248,6 +268,10 @@ function createProviderRows(picker) {
     checkbox.type = 'checkbox';
     checkbox.name = picker.key;
     checkbox.value = row.id;
+    if (isPirten(row.id) && picker === nativePicker) {
+      checkbox.disabled = true;
+      name.textContent = row.name + ' · 请在插件折叠中选择';
+    }
     label.append(checkbox, content);
     picker.rows.set(row.id, { label, checkbox, search: `${row.name} ${row.id}`.toLowerCase() });
   }
@@ -276,14 +300,27 @@ function summaryHelp(method) {
   return '由' + target + '生成交接摘要。每次摘要额外请求一次，可能计费。';
 }
 
+function onlyPirtenLocal(modes) {
+  const local = [...modes].filter(([, mode]) => mode === localPicker.key);
+  return local.length > 0 && local.every(([id]) => isPirten(id));
+}
+
 function usingBackup() {
-  return localSummary.value === 'backup' || (nativeSummary.value === 'backup' && nativePicker.count > 0);
+  return (!localSummary.hidden && localSummary.value === 'backup') || (nativeSummary.value === 'backup' && nativePicker.count > 0);
 }
 
 function modelPreview() {
-  $('#local-summary-help').textContent = summaryHelp(localSummary.value);
+  const pirtenOnly = onlyPirtenLocal(providerModes(saved));
+  localSummary.hidden = pirtenOnly;
+  $('#local-at-label').textContent = pirtenOnly ? '交接轮次' : '折叠轮次';
+  $('#local-help').textContent = pirtenOnly ? '每次工具执行后继续请求也计一次。仅收到服务端续接引用时，提醒模型整理交接文件。'
+    : '发送前整理旧历史，保留用户指令和最近的工具调用。适用于拒绝原生压缩的供应商。';
+  $('#context-help').textContent = pirtenOnly ? 'Pirten 实际阈值最高 240K，填 0 仅按轮次触发。1K 为 1,000 tokens。'
+    : '发送前估算输入，含子代理继承的历史。轮次和上下文先到哪项就折叠。1K 为 1,000 tokens，填 0 关闭此项。';
+  $('#native-rejection-note').hidden = pirtenOnly;
+  $('#local-summary-help').textContent = pirtenOnly ? 'Pirten 仅在本地摘录，额外请求为零。' : summaryHelp(localSummary.value);
   $('#native-summary-help').textContent = summaryHelp(nativeSummary.value);
-  $('#summary-note').hidden = localSummary.value === 'code' && nativeSummary.value === 'code';
+  $('#summary-note').hidden = (pirtenOnly || localSummary.value === 'code') && (nativePicker.count === 0 || nativeSummary.value === 'code');
   const preview = $('#model-selection');
   const [provider, ...id] = selectedModel.split('/');
   const name = catalog?.providers.find(row => row.id === provider)?.name;
@@ -359,7 +396,7 @@ function setupModelProviders() {
   const selectedProvider = selectedModel.split('/', 1)[0];
   let found = false;
   for (const row of catalog.providers) {
-    if (!row.modelCount) continue;
+    if (!row.modelCount || isPirten(row.id)) continue;
     const label = row.name === row.id ? row.name : `${row.name} · ${row.id}`;
     const option = new Option(label, row.id);
     option.title = row.id;
@@ -429,6 +466,11 @@ function restoreSavedModel() {
 async function checkSelectedModel(directory, inactive) {
   const model = selectedModel;
   if (!model || !directory) return;
+  if (isPirten(model.split('/')[0])) {
+    modelValidationError = 'Pirten 仅支持本地折叠，请更换备用摘要模型。';
+    modelPreview();
+    return;
+  }
   try {
     const entry = await findModel(directory, model);
     if (directory !== catalog || model !== selectedModel) return;
@@ -628,7 +670,7 @@ save.addEventListener('click', async () => {
       const nativeMethod = changedNativeSummary ? nativeSummary.value : nativeMode(current);
       const needsBackup = (mode, changed, providerKey) => mode === 'backup' && (changed || changedModel || additions.has(providerKey)
         || (changedEnabled && enabled.checked && [...modes.values()].includes(providerKey)));
-      const enablingBackup = needsBackup(method, changedSummary, localPicker.key);
+      const enablingBackup = !onlyPirtenLocal(modes) && needsBackup(method, changedSummary, localPicker.key);
       const enablingNative = needsBackup(nativeMethod, changedNativeSummary, nativePicker.key);
       // A second page may have changed the backup during the bridge cooldown.
       if ((enablingNative || enablingBackup) && !changedModel && selectedModel !== (current.backupModel || '')) {

@@ -1,6 +1,7 @@
-import { MARKER, markerFrom, compacting, isRoundLimit, CODEX_COMPACT, CLAUDE_COMPACT, optionsOf, policyFor, handles, directProviderOf, historyReplies, itemsOf } from './lib/policy.js';
+import { MARKER, markerFrom, compacting, isRoundLimit, CODEX_COMPACT, CLAUDE_COMPACT, optionsOf, policyFor, handles, directProviderOf, selectedProvider, historyReplies, itemsOf, isPirten } from './lib/policy.js';
+import { applyPirten, pirtenThreshold } from './lib/pirten.js';
 import { applySummary, localCut } from './lib/history.js';
-import { planContextFold } from './lib/context.js';
+import { contextTokens, planContextFold } from './lib/context.js';
 
 function visitLastUserText(body, protocol, visit) {
   if (protocol === 'responses' && typeof body.input === 'string') return visit(body, 'input', 0);
@@ -44,12 +45,19 @@ function historyGuard(body, ctx) {
   if (!handles(body, ctx, options) || compacting(body, ctx)) return;
   const requests = historyReplies(body, ctx.protocol) + 1;
   const items = itemsOf(body, ctx.protocol);
-  const contextPlan = options.localProviders.length
-    ? planContextFold(body, items, policyFor(options, options.localProviders[0])) : undefined;
-  if (!contextPlan && requests < options.roundLimit && (!options.localProviders.length || requests < options.localAt)) return;
+  const ordinary = options.localProviders.find(id => !isPirten(id));
+  const contextPlan = ordinary ? planContextFold(body, items, policyFor(options, ordinary)) : undefined;
+  if (!options.providers.some(isPirten) && !contextPlan && requests < options.roundLimit && (!ordinary || requests < options.localAt)) return;
   const patches = {};
   const folds = new Map();
   for (const id of options.providers) {
+    if (isPirten(id)) {
+      // The stateless fallback cannot remember a new conversation across calls.
+      const threshold = pirtenThreshold(options);
+      const manual = requests >= options.localAt || Boolean(threshold && contextTokens(body, items) >= threshold);
+      patches[id] = { requests, manual };
+      continue;
+    }
     const policy = policyFor(options, id);
     const plan = policy.pluginFolding && contextPlan;
     if (!plan && requests < policy.fallbackAt) continue;
@@ -70,9 +78,16 @@ function historyGuard(body, ctx) {
 }
 
 export function onRequest(body, ctx) {
+  const options = optionsOf(ctx.options);
+  if (handles(body, ctx, options) && isPirten(directProviderOf(body.model, options.providers)) && compacting(body, ctx)) {
+    return ctx.reject(400, 'Pirten 不支持原生压缩，请在当前会话整理进度后开新会话继续。');
+  }
   const mark = markerFrom(body) || historyGuard(body, ctx);
   if (!mark) return;
   delete body[MARKER];
+  if (mark.pirtenLimit && isPirten(mark.directProvider)) {
+    return ctx.reject(400, 'Pirten 已明确返回本会话达到 100 次调用上限。请开新会话继续，重复压缩无法增加调用次数。');
+  }
   ctx.state.guard = mark;
   if (mark.native) {
     if (mark.backupModel) body.model = mark.backupModel;
@@ -95,11 +110,11 @@ export function onRequest(body, ctx) {
 export function onProvider(body, ctx) {
   const mark = ctx.state.guard;
   if (!mark) return;
-  const selected = mark.providers.includes(ctx.provider.id);
-  ctx.state.active = !mark.native && selected;
-  ctx.state.pluginFolding = mark.localProviders?.includes(ctx.provider.id);
-  ctx.state.provider = ctx.provider;
-  ctx.state.patch = mark.patches[ctx.provider.id];
+  const selected = selectedProvider(ctx.provider.id, mark.providers);
+  ctx.state.active = !mark.native && Boolean(selected);
+  ctx.state.pluginFolding = mark.localProviders?.includes(selected);
+  ctx.state.provider = selected ? { id: selected, model: ctx.provider.model } : ctx.provider;
+  ctx.state.patch = selected ? mark.patches[selected] : undefined;
   if (mark.native) {
     const backup = directProviderOf(mark.backupModel, [ctx.provider.id]);
     const patch = backup ? mark.patches[mark.directProvider] : ctx.state.patch;
@@ -114,6 +129,9 @@ export function onProvider(body, ctx) {
     }
   });
   if (selected) {
+    if (isPirten(ctx.provider.id) && ctx.state.patch) {
+      changed = applyPirten(body, ctx.protocol, ctx.state.patch) || changed;
+    }
     changed = applyPatch(body, ctx.protocol, ctx.state.patch) || changed;
     if (ctx.protocol === 'chat' && body.stream && !ctx.state.pluginFolding) {
       body.stream_options = { ...body.stream_options, include_usage: true };
