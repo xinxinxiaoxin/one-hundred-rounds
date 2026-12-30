@@ -1,0 +1,3 @@
+*.gz binary
+test export-ignore
+.impeccable export-ignore

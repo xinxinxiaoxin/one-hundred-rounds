@@ -12,6 +12,18 @@ import { recentClientAgents, summaryUA } from '../lib/user-agent.mjs';
 import { contextTokens } from '../lib/context.js';
 import { contextFold, countText } from '../lib/tokens.mjs';
 import { countTokens } from 'gpt-tokenizer/encoding/o200k_base';
+import { loadCounter } from '../lib/o200k.mjs';
+
+test('the packed counter matches ordinary o200k text, merge ties and UTF-8 chunk boundaries', () => {
+  const reference = text => countTokens(text, { disallowedSpecial: new Set() });
+  const count = loadCounter();
+  for (const text of ['', '一百轮，摘要、Tools 12345 🧑‍💻 𝐀', ' abc-123 /\r\n---<|endoftext|>',
+    'A'.repeat(8192), '龍'.repeat(8192), '👩‍👩‍👧‍👧'.repeat(300), 'let x = "hello"; // e\u0301'.repeat(37)]) {
+    assert.equal(count(text), reference(text));
+  }
+  const prefix = 'a'.repeat(8191);
+  assert.equal(countText(prefix + '😀中文'), reference(prefix) + reference('😀中文'));
+});
 
 process.env.XDG_CONFIG_HOME = await mkdtemp(join(tmpdir(), 'one-hundred-regressions-'));
 const hooks = await import('../counter.hooks.js');

@@ -1,6 +1,6 @@
 {
   "name": "one-hundred-rounds",
-  "version": "0.1.18",
+  "version": "0.1.19",
   "private": true,
   "type": "module",
   "main": "./index.mjs",
@@ -11,10 +11,11 @@
   "bugs": {"url": "https://github.com/xinxinxiaoxin/one-hundred-rounds/issues"},
   "keywords": ["magpie-plugin", "magpie-page", "codex", "claude", "antigravity", "context-compaction"],
   "files": ["index.mjs", "counter.hooks.js", "guard.middleware.js", "lib", "ui/index.html", "ui/app.js", "ui/catalog.js", "ui/style.css", "ui/icon.png", "README.md", "VALIDATION.md", "LICENSE", "THIRD_PARTY_NOTICES.md"],
-  "dependencies": {
+  "devDependencies": {
     "gpt-tokenizer": "4.1.2"
   },
   "scripts": {
+    "build:tokens": "node scripts/pack-tokens.mjs",
     "test": "node --test test/*.test.mjs",
     "test:host": "node test/magpie-host.mjs"
   },

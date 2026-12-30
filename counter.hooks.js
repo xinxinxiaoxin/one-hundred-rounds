@@ -4,7 +4,7 @@ import { hasInitialTask, pirtenBudget, pirtenItems, pirtenText, pirtenThreshold 
 import { createStore, digest } from './lib/state.mjs';
 import { modelContext, summarize, matchesSummary, matchesPrefix, protectedCompaction, applySummary, summaryPrefix, localFold } from './lib/compact.mjs';
 import { detectRejection } from './lib/limit.mjs';
-import { contextFold, countText } from './lib/tokens.mjs';
+import { byteBound, contextFold, countText } from './lib/tokens.mjs';
 import { contextTokens } from './lib/context.js';
 import { modelHandoff } from './lib/handoff.mjs';
 import { requestUA, summaryUA } from './lib/user-agent.mjs';
@@ -184,7 +184,8 @@ function preparePirten(id, window, history, mark, options) {
   const next = Math.max(reserved, remaining) + 1;
   const visible = opening ? pirtenItems(items, protocol, opening) : items;
   const usage = state.exhausted === 'context-usage' && state.threshold === threshold;
-  const full = threshold && (usage || state.exhausted === 'context-limit' || contextTokens(body, visible, countText) >= threshold);
+  const full = threshold && (usage || state.exhausted === 'context-limit' ||
+    (byteBound(history, visible) >= threshold && contextTokens(body, visible, countText) >= threshold));
   const due = next >= options.localAt || full;
   const reset = due && !delta && items.length > start && hasInitialTask(items)
     && !items.some(item => protectedCompaction(item) || item.type === 'item_reference');
